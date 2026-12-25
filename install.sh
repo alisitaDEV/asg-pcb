@@ -8,76 +8,74 @@ ASSETS_DIR="$SCRIPT_DIR/assets"
 TARGET_DIR="$HOME/Apps/$APP_ID"
 DESKTOP_DIR="$HOME/.local/share/applications"
 DESKTOP_FILE="$DESKTOP_DIR/$APP_ID.desktop"
+LIB_DIR="$HOME/.config/pcbku"
+VENV="$TARGET_DIR/venv"
+
+die() { echo "Error: $*" >&2; exit 1; }
 
 echo "=== Installer $APP_NAME ==="
 
-# 0. Pastikan folder assets ada
-if [ ! -d "$ASSETS_DIR" ]; then
-    echo "Error: Folder assets tidak ditemukan di $ASSETS_DIR"
-    exit 1
+# 0. Pemeriksaan awal
+[ "$(id -u)" -ne 0 ] || die "Jangan jalankan dengan sudo."
+[ -f "$ASSETS_DIR/$APP_ID.py" ] || die "$ASSETS_DIR/$APP_ID.py tidak ditemukan."
+command -v python3 >/dev/null 2>&1 || die "python3 belum terpasang."
+python3 -c "import venv, ensurepip" 2>/dev/null \
+    || die "Modul venv belum ada. Ubuntu/Debian: sudo apt install python3-venv"
+
+# 1. Salin file aplikasi
+echo "[1/4] Menyalin file ke $TARGET_DIR ..."
+mkdir -p "$TARGET_DIR" "$DESKTOP_DIR"
+cp -f "$ASSETS_DIR/$APP_ID.py" "$TARGET_DIR/"
+if [ -f "$ASSETS_DIR/$APP_ID.png" ]; then
+    cp -f "$ASSETS_DIR/$APP_ID.png" "$TARGET_DIR/"
+else
+    echo "Peringatan: ikon $APP_ID.png tidak ditemukan."
 fi
 
-# 1. Buat direktori tujuan
-mkdir -p "$TARGET_DIR"
-mkdir -p "$DESKTOP_DIR"
+# Library komponen: jangan menimpa milik pengguna
+if [ -f "$ASSETS_DIR/library.json" ] && [ ! -f "$LIB_DIR/library.json" ]; then
+    mkdir -p "$LIB_DIR"
+    cp "$ASSETS_DIR/library.json" "$LIB_DIR/"
+fi
 
-# 2. Salin file aplikasi dari folder assets (asg-pcb.py, asg-pcb.png, dan folder venv jika ada)
-echo "[1/4] Menyalin file dari $ASSETS_DIR ke $TARGET_DIR ..."
-for item in asg-pcb.py asg-pcb.png; do
-    if [ -e "$ASSETS_DIR/$item" ]; then
-        cp -f "$ASSETS_DIR/$item" "$TARGET_DIR/"
+# 2. Buat venv di komputer ini (venv tidak boleh disalin antar komputer)
+echo "[2/4] Menyiapkan Python dan PySide6 ..."
+if ! "$VENV/bin/python" -c "import PySide6.QtWidgets" >/dev/null 2>&1; then
+    rm -rf "$VENV"
+    python3 -m venv "$VENV"
+    if [ -d "$ASSETS_DIR/wheels" ]; then
+        "$VENV/bin/python" -m pip install --no-index --find-links "$ASSETS_DIR/wheels" PySide6 \
+            || die "Gagal memasang dari folder wheels."
     else
-        echo "Peringatan: $item tidak ditemukan di $ASSETS_DIR"
+        "$VENV/bin/python" -m pip install PySide6 \
+            || die "Gagal mengunduh PySide6. Periksa koneksi internet."
     fi
-done
+fi
+"$VENV/bin/python" -c "import PySide6.QtWidgets" || die "PySide6 tidak bisa dimuat (lihat pesan di atas)."
 
-if [ -d "$ASSETS_DIR/venv" ]; then
-    rm -rf "$TARGET_DIR/venv"
-    cp -r "$ASSETS_DIR/venv" "$TARGET_DIR/"
-    # Perbaiki permission eksekusi di dalam venv/bin jika diperlukan
-    chmod +x "$TARGET_DIR/venv/bin/"* 2>/dev/null || true
-elif [ -d "$ASSETS_DIR/.venv" ]; then
-    rm -rf "$TARGET_DIR/.venv"
-    cp -r "$ASSETS_DIR/.venv" "$TARGET_DIR/"
-    chmod +x "$TARGET_DIR/.venv/bin/"* 2>/dev/null || true
-else
-    echo "Info: Folder venv tidak ditemukan di $ASSETS_DIR, akan menggunakan python3 sistem."
+if command -v ldconfig >/dev/null 2>&1 || [ -x /sbin/ldconfig ]; then
+    if ! { ldconfig -p 2>/dev/null || /sbin/ldconfig -p; } | grep libxcb-cursor >/dev/null; then
+        echo "Peringatan: libxcb-cursor belum ada. Ubuntu/Debian: sudo apt install libxcb-cursor0"
+    fi
 fi
 
-# 3. Tentukan interpreter Python yang dipakai
-if [ -x "$TARGET_DIR/venv/bin/python" ]; then
-    PYTHON_EXEC="$TARGET_DIR/venv/bin/python"
-elif [ -x "$TARGET_DIR/.venv/bin/python" ]; then
-    PYTHON_EXEC="$TARGET_DIR/.venv/bin/python"
-else
-    PYTHON_EXEC="python3"
-fi
-
-# Beri izin eksekusi pada script utama
-if [ -f "$TARGET_DIR/asg-pcb.py" ]; then
-    chmod +x "$TARGET_DIR/asg-pcb.py"
-fi
-
-# 4. Buat file .desktop
-echo "[2/4] Membuat desktop entry di $DESKTOP_FILE ..."
+# 3. Desktop entry
+echo "[3/4] Membuat menu aplikasi ..."
 cat << EOF > "$DESKTOP_FILE"
 [Desktop Entry]
 Version=1.0
 Type=Application
 Name=$APP_NAME
 Comment=Aplikasi pembuat layout PCB
-Exec=$PYTHON_EXEC $TARGET_DIR/asg-pcb.py
+Exec="$VENV/bin/python" "$TARGET_DIR/$APP_ID.py"
 Path=$TARGET_DIR
-Icon=$TARGET_DIR/asg-pcb.png
+Icon=$TARGET_DIR/$APP_ID.png
 Terminal=false
 Categories=Development;Electronics;Engineering;
 StartupNotify=true
 EOF
-
 chmod 644 "$DESKTOP_FILE"
 
-# 5. Perbarui cache menu desktop
-echo "[3/4] Memperbarui database menu aplikasi..."
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
 fi
@@ -85,6 +83,4 @@ if command -v kbuildsycoca6 >/dev/null 2>&1; then
     kbuildsycoca6 >/dev/null 2>&1 || true
 fi
 
-echo "[4/4] Selesai! $APP_NAME sudah terpasang di $TARGET_DIR dan muncul di menu aplikasi."
-echo "Catatan: Jika folder venv dipindahkan antar komputer dengan versi Python/path berbeda,"
-echo "         Anda mungkin perlu membuat ulang venv di $TARGET_DIR."
+echo "[4/4] Selesai! $APP_NAME terpasang di $TARGET_DIR."
