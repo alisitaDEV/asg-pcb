@@ -1,0 +1,881 @@
+#!/usr/bin/env python3
+"""PCB sederhana: top = komponen, bottom = jalur, pad di keduanya. Satuan mm."""
+import base64, copy, json, math, sys
+from functools import lru_cache
+from pathlib import Path
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt, QPointF, QRectF, QMarginsF, QSizeF, QLocale
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QKeySequence, QPainter,
+    QPainterPath, QPainterPathStroker, QImage, QPageSize, QPdfWriter, QPen, QTransform)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
+    QToolBar, QVBoxLayout, QWidget)
+
+LIB_FILE = Path.home() / ".config/pcbku/library.json"
+
+def pad(x, y, shape="round", w=2.0, h=2.0, hole=0.8):
+    return {"t": "pad", "shape": shape, "x": x, "y": y, "w": w, "h": h, "hole": hole}
+
+def line(*pts):
+    return {"t": "line", "pts": [list(p) for p in pts], "w": 0.25}
+
+def box(x1, y1, x2, y2):
+    return line((x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1))
+
+def circle(cx, cy, r):
+    return line(*[(cx + r * math.cos(a * math.pi / 16), cy + r * math.sin(a * math.pi / 16))
+                  for a in range(33)])
+
+def builtin():
+    dip = [pad(x, i * 2.54, "rect" if (x, i) == (0, 0) else "round", 1.8, 1.8)
+           for x in (0, 7.62) for i in range(4)]
+    return {
+        "Resistor": {"prefix": "R", "parts": [pad(0, 0), pad(10.16, 0), box(2.54, -1.27, 7.62, 1.27),
+                     line((1, 0), (2.54, 0)), line((7.62, 0), (9.16, 0))]},
+        "Elco": {"prefix": "C", "parts": [pad(0, 0, "rect"), pad(2.54, 0), circle(1.27, 0, 3.0)]},
+        "LED 5mm": {"prefix": "D", "parts": [pad(0, 0, "rect"), pad(2.54, 0), circle(1.27, 0, 2.7)]},
+        "IC DIP-8": {"prefix": "U", "parts": dip + [box(1.27, -1.27, 6.35, 8.89),
+                     line((3.0, -1.27), (3.81, -0.4), (4.62, -1.27))]},
+        "Header 1x4": {"prefix": "J", "parts": [pad(i * 2.54, 0, "rect" if i == 0 else "round", 1.8, 1.8)
+                       for i in range(4)] + [box(-1.27, -1.27, 8.89, 1.27)]},
+    }
+
+@lru_cache(maxsize=64)
+def image_of(data, color):
+    img = QImage.fromData(base64.b64decode(data)).convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    qp = QPainter(img)
+    qp.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    qp.fillRect(img.rect(), QColor(color))
+    qp.end()
+    return img
+
+def encode_image(img):
+    """Ubah ke hitam-putih: bagian gelap tercetak, bagian terang transparan."""
+    if img.width() > 1500 or img.height() > 1500:
+        img = img.scaled(1500, 1500, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    flat = QImage(img.size(), QImage.Format_RGB32)
+    flat.fill(QColor("white"))
+    qp = QPainter(flat)
+    qp.drawImage(0, 0, img)
+    qp.end()
+    mask = flat.convertToFormat(QImage.Format_Mono, Qt.MonoOnly | Qt.ThresholdDither)
+    mask = mask.convertToFormat(QImage.Format_Grayscale8)
+    mask.invertPixels()
+    out = QImage(img.size(), QImage.Format_ARGB32)
+    out.fill(QColor("black"))
+    out.setAlphaChannel(mask)
+    raw = QByteArray()
+    buf = QBuffer(raw)
+    buf.open(QIODevice.WriteOnly)
+    out.save(buf, "PNG")
+    return base64.b64encode(bytes(raw)).decode()
+
+def glyphs(text, x, y, size, rot=0, mirror=False):
+    """Bentuk huruf berpusat di (x, y); size kira-kira tinggi huruf (mm)."""
+    font = QFont()
+    font.setPixelSize(100)
+    path = QPainterPath()
+    path.addText(0, 0, font, text)
+    c = path.boundingRect().center()
+    k = size / 72
+    t = QTransform().translate(x, y).rotate(rot).scale(-k if mirror else k, k).translate(-c.x(), -c.y())
+    return t.map(path)
+
+def text_glyphs(p):
+    return glyphs(p["text"], p["x"], p["y"], p["size"], p["rot"], p["layer"] == "bottom")
+
+def transform(it, fn, swap=False):
+    """Geser/putar item apa pun; fn(x, y) -> (x, y)."""
+    if it["t"] == "comp":
+        for p in it["parts"]:
+            transform(p, fn, swap)
+    elif it["t"] == "pad":
+        it["x"], it["y"] = fn(it["x"], it["y"])
+        if swap:
+            it["w"], it["h"] = it["h"], it["w"]
+    elif it["t"] in ("img", "text"):
+        it["x"], it["y"] = fn(it["x"], it["y"])
+        if swap:
+            it["rot"] = (it["rot"] + 90) % 360
+    elif it["t"] == "arc":
+        it["x"], it["y"] = fn(it["x"], it["y"])
+        if swap:
+            it["start"] = (it["start"] + 90) % 360
+    else:
+        it["pts"] = [list(fn(x, y)) for x, y in it["pts"]]
+
+def parts(it):
+    return it["parts"] if it["t"] == "comp" else [it]
+
+def path_of(it):
+    p = QPainterPath()
+    if it["t"] == "text":
+        p.addRect(text_glyphs(it).boundingRect())
+    elif it["t"] == "img":
+        w, h = (it["h"], it["w"]) if it["rot"] % 180 else (it["w"], it["h"])
+        p.addRect(QRectF(it["x"] - w / 2, it["y"] - h / 2, w, h))
+    elif it["t"] == "pad":
+        r = QRectF(it["x"] - it["w"] / 2, it["y"] - it["h"] / 2, it["w"], it["h"])
+        p.addEllipse(r) if it["shape"] == "round" else p.addRect(r)
+    else:
+        if it["t"] == "arc":
+            n = max(2, int(it["span"] / 4))
+            angles = [math.radians(it["start"] + it["span"] * k / n) for k in range(n + 1)]
+            pts = [(it["x"] + it["r"] * math.cos(a), it["y"] + it["r"] * math.sin(a)) for a in angles]
+        else:
+            pts = it["pts"]
+        p.moveTo(*pts[0])
+        for pt in pts[1:]:
+            p.lineTo(*pt)
+    return p
+
+def bounds(it):
+    r = QRectF()
+    for p in parts(it):
+        r = r.united(path_of(p).boundingRect().adjusted(-.1, -.1, .1, .1))
+    return r
+
+def draw(qp, items, sel=(), tracks=True, pads=True, silk=True,
+         copper="#000000", pad_color="#000000", ink="#000000", hole="#ffffff", labels=True, values=True):
+    flat = [(p, i in sel, it) for i, it in enumerate(items) for p in parts(it)]
+    mark = lambda s, c: QColor("#ffd84d" if s else c)
+    def stroke(p, color):
+        qp.strokePath(path_of(p), QPen(color, p["w"], Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    for p, s, _ in flat:  # gambar digambar paling bawah
+        if p["t"] == "img" and (silk if p["layer"] == "top" else tracks):
+            qp.save()
+            qp.translate(p["x"], p["y"])
+            qp.rotate(p["rot"])
+            if p["layer"] == "bottom":
+                qp.scale(-1, 1)
+            area = QRectF(-p["w"] / 2, -p["h"] / 2, p["w"], p["h"])
+            qp.setRenderHint(QPainter.SmoothPixmapTransform)
+            qp.drawImage(area, image_of(p["data"], ink if p["layer"] == "top" else copper))
+            if s:
+                qp.setPen(QPen(QColor("#ffd84d"), 0))
+                qp.setBrush(Qt.NoBrush)
+                qp.drawRect(area)
+            qp.restore()
+    if tracks:
+        for p, s, _ in flat:
+            if p["t"] == "track":
+                stroke(p, mark(s, copper))
+    if pads:
+        for p, s, _ in flat:
+            if p["t"] == "pad":
+                qp.fillPath(path_of(p), mark(s, pad_color))
+        for p, _, _ in flat:
+            if p["t"] == "pad" and p["hole"] > 0:
+                path = QPainterPath()
+                path.addEllipse(QPointF(p["x"], p["y"]), p["hole"] / 2, p["hole"] / 2)
+                qp.fillPath(path, QColor(hole))
+    if silk:
+        for p, s, _ in flat:
+            if p["t"] in ("line", "arc"):
+                stroke(p, mark(s, ink))
+        for i, it in enumerate(items):
+            if it["t"] == "comp":
+                r = bounds(it)
+                x = r.center().x()
+                if labels:
+                    qp.fillPath(glyphs(it["name"], x, r.top() - 1, 1.2), mark(i in sel, ink))
+                if values and it.get("value"):
+                    qp.fillPath(glyphs(it["value"], x, r.bottom() + 1, 1.2), mark(i in sel, ink))
+    for p, s, _ in flat:
+        if p["t"] == "text" and (silk if p["layer"] == "top" else tracks):
+            qp.fillPath(text_glyphs(p), mark(s, ink if p["layer"] == "top" else copper))
+
+class Canvas(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.items, self.undo_stack, self.redo_stack = [], [], []
+        self.board = [50.0, 40.0]
+        self.sel, self.path = set(), []
+        self.tool, self.scale, self.off = "select", 10.0, QPointF(30, 30)
+        self.cursor_mm, self.rot = QPointF(), 0
+        self.drag = self.pan = None
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def to_mm(self, pos):
+        return (pos - self.off) / self.scale
+
+    def snap(self, p):
+        g = self.win.grid_value()
+        return QPointF(round(p.x() / g) * g, round(p.y() / g) * g)
+
+    def push(self):
+        self.undo_stack.append(copy.deepcopy((self.items, self.board)))
+        self.redo_stack.clear()
+
+    def history(self, src, dst):
+        if src:
+            dst.append(copy.deepcopy((self.items, self.board)))
+            self.items, self.board = src.pop()
+            self.sel.clear()
+            self.win.sync_board()
+            self.update()
+
+    def finish_path(self):
+        if len(self.path) > 1:
+            self.push()
+            kind = self.tool
+            w = self.win.width_box.value() if kind == "track" else 0.25
+            self.items.append({"t": kind, "pts": self.path, "w": w})
+        self.path = []
+        self.update()
+
+    def hit(self, pt):
+        best = (0, None)
+        for i, it in enumerate(self.items):
+            score = 0
+            for p in parts(it):
+                shape = path_of(p)
+                if p["t"] not in ("pad", "img", "text"):
+                    s = QPainterPathStroker()
+                    s.setWidth(max(p["w"], 0.8))
+                    shape = s.createStroke(shape)
+                if shape.contains(pt):
+                    score = max(score, {"pad": 4, "track": 3, "line": 2, "arc": 2, "img": 1, "text": 2}[p["t"]])
+            if it["t"] == "comp" and bounds(it).contains(pt):
+                score = max(score, 1)
+            if score and score >= best[0]:
+                best = (score, i)
+        return best[1]
+
+    def new_comp(self, at):
+        name = self.win.lib_box.currentText()
+        entry = self.win.library[name]
+        it = {"t": "comp", "name": "", "parts": copy.deepcopy(entry["parts"])}
+        for _ in range(self.rot % 4):
+            transform(it, lambda x, y: (-y, x), True)
+        transform(it, lambda x, y: (x + at.x(), y + at.y()))
+        used = {o.get("name") for o in self.items}
+        n = 1
+        while f"{entry['prefix']}{n}" in used:
+            n += 1
+        it["name"] = f"{entry['prefix']}{n}"
+        return it
+
+    def new_arc(self, edge):
+        x, y = self.path[0]
+        r = max(0.1, math.hypot(edge.x() - x, edge.y() - y))
+        return {"t": "arc", "x": x, "y": y, "r": r, "start": self.win.start.value(),
+                "span": self.win.span.value(), "w": 0.25}
+
+    def paintEvent(self, _):
+        qp = QPainter(self)
+        qp.setRenderHint(QPainter.Antialiasing)
+        qp.fillRect(self.rect(), QColor("#1c2226"))
+        qp.translate(self.off)
+        qp.scale(self.scale, self.scale)
+        w, h = self.board
+        qp.fillRect(QRectF(0, 0, w, h), QColor("#14452f"))
+        g = self.win.grid_value()
+        if g * self.scale >= 6:
+            qp.setPen(QPen(QColor("#5c8a72"), 0))
+            for ix in range(int(w / g) + 1):
+                for iy in range(int(h / g) + 1):
+                    qp.drawPoint(QPointF(ix * g, iy * g))
+        view = self.win.view
+        colors = dict(copper="#4f8fd9", pad_color="#d9a84b", ink="#f2f2f2", hole="#1c2226")
+        draw(qp, self.items, self.sel, tracks=view != "Top", silk=view != "Bottom",
+             labels=self.win.show_labels, values=self.win.show_vals, **colors)
+        qp.setOpacity(0.5)
+        if self.path and self.tool == "arc":
+            draw(qp, [self.new_arc(self.cursor_mm)], **colors)
+        elif self.path:
+            pts = self.path + [[self.cursor_mm.x(), self.cursor_mm.y()]]
+            width = self.win.width_box.value() if self.tool == "track" else 0.25
+            qp.strokePath(path_of({"t": "line", "pts": pts}),
+                          QPen(QColor("white"), width, Qt.SolidLine, Qt.RoundCap))
+        if self.tool == "comp":
+            draw(qp, [self.new_comp(self.cursor_mm)], **colors)
+
+    def mousePressEvent(self, e):
+        raw = self.to_mm(e.position())
+        p = self.snap(raw)
+        if e.button() == Qt.MiddleButton:
+            self.pan = e.position()
+        elif e.button() == Qt.RightButton:
+            self.finish_path()
+        elif self.tool == "select":
+            i = self.hit(raw)
+            if e.modifiers() & Qt.ShiftModifier:
+                if i is not None:
+                    self.sel ^= {i}
+            elif i not in self.sel:
+                self.sel = set() if i is None else {i}
+            if i in self.sel:
+                self.drag = (p, copy.deepcopy((self.items, self.board)), False)
+            self.win.show_values()
+        elif self.tool == "text":
+            text, ok = QInputDialog.getText(self, "Teks", "Isi teks:")
+            if ok and text.strip():
+                self.push()
+                self.items.append({"t": "text", "x": p.x(), "y": p.y(), "text": text.strip(),
+                                   "size": self.win.text_size.value(), "rot": 0,
+                                   "layer": "bottom" if self.win.view == "Bottom" else "top"})
+        elif self.tool == "arc":
+            if not self.path:
+                self.path = [[p.x(), p.y()]]
+            elif [p.x(), p.y()] != self.path[0]:
+                self.push()
+                arc = self.new_arc(p)
+                self.items.append(arc)
+                self.win.set_spin(self.win.radius, arc["r"])
+                self.path = []
+        elif self.tool in ("track", "line"):
+            pt = [p.x(), p.y()]
+            if not self.path or self.path[-1] != pt:
+                self.path.append(pt)
+        else:
+            self.push()
+            if self.tool == "comp":
+                self.items.append(self.new_comp(p))
+            else:
+                w = self.win.pad_w.value()
+                h = w if self.tool == "round" else self.win.pad_h.value()
+                self.items.append(pad(p.x(), p.y(), self.tool, w, h, self.win.hole.value()))
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        if self.pan is not None:
+            self.off += e.position() - self.pan
+            self.pan = e.position()
+        self.cursor_mm = self.snap(self.to_mm(e.position()))
+        if self.drag:
+            start, before, _ = self.drag
+            d = self.cursor_mm - start
+            self.items = copy.deepcopy(before[0])
+            for i in self.sel:
+                transform(self.items[i], lambda x, y: (x + d.x(), y + d.y()))
+            self.drag = (start, before, not d.isNull())
+        self.win.statusBar().showMessage(f"X {self.cursor_mm.x():.3f} mm   Y {self.cursor_mm.y():.3f} mm")
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MiddleButton:
+            self.pan = None
+        elif self.drag and e.button() == Qt.LeftButton:
+            if self.drag[2]:
+                self.undo_stack.append(self.drag[1])
+                self.redo_stack.clear()
+            self.drag = None
+
+    def wheelEvent(self, e):
+        before = self.to_mm(e.position())
+        self.scale = min(200, max(2, self.scale * (1.15 if e.angleDelta().y() > 0 else 1 / 1.15)))
+        self.off = e.position() - before * self.scale
+        self.update()
+
+    def keyPressEvent(self, e):
+        if self.drag:
+            return
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.finish_path()
+        elif e.key() == Qt.Key_Escape:
+            self.path = []
+            self.sel.clear()
+        self.update()
+
+    def delete(self):
+        if self.sel and not self.drag:
+            self.push()
+            self.items = [it for i, it in enumerate(self.items) if i not in self.sel]
+            self.sel.clear()
+            self.update()
+
+    def select_all(self):
+        self.win.set_tool("select")
+        self.sel = set(range(len(self.items)))
+        self.update()
+
+    def rotate(self):
+        if self.tool == "comp":
+            self.rot += 1
+        elif self.sel:
+            self.push()
+            r = QRectF()
+            for i in self.sel:
+                r = r.united(bounds(self.items[i]))
+            c = self.snap(r.center())
+            for i in self.sel:
+                transform(self.items[i], lambda x, y: (c.x() - (y - c.y()), c.y() + (x - c.x())), True)
+        self.update()
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("PCB Sederhana")
+        self.resize(1200, 750)
+        self.library = builtin()
+        try:
+            self.library.update(json.loads(LIB_FILE.read_text()))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "Library rusak", str(err))
+        self.canvas = c = Canvas(self)
+        self.setCentralWidget(c)
+        self.file_path = None
+        self.saved = self.snapshot()
+
+        self.view = "Semua"
+        self.show_labels = self.show_vals = True
+        def action(menu, text, fn, key=None):
+            a = QAction(text, self)
+            if key:
+                a.setShortcuts([QKeySequence(k) for k in key.split(",")])
+            a.triggered.connect(lambda _=False: fn())
+            menu.addAction(a)
+            return a
+
+        m = self.menuBar().addMenu("&File")
+        action(m, "Buka…", self.open_file, "Ctrl+O")
+        action(m, "Simpan", self.save_file, "Ctrl+S")
+        action(m, "Simpan sebagai…", self.save_as, "Ctrl+Shift+S")
+        action(m, "Export PDF…", self.export_pdf, "Ctrl+E")
+        m.addSeparator()
+        action(m, "Keluar", self.close, "Ctrl+Q")
+
+        m = self.menuBar().addMenu("&Edit")
+        action(m, "Undo", lambda: c.history(c.undo_stack, c.redo_stack), "Ctrl+Z")
+        action(m, "Redo", lambda: c.history(c.redo_stack, c.undo_stack), "Ctrl+Y")
+        m.addSeparator()
+        action(m, "Putar", c.rotate, "R")
+        action(m, "Hapus", c.delete, "Del,Backspace")
+        action(m, "Pilih semua", c.select_all, "Ctrl+A")
+        m.addSeparator()
+        sub = m.addMenu("Bentuk lingkaran")
+        action(sub, "Penuh (360°)", lambda: self.set_span(360), "F")
+        action(sub, "Setengah (180°)", lambda: self.set_span(180), "H")
+        action(sub, "Seperempat (90°)", lambda: self.set_span(90), "Q")
+
+        m = self.menuBar().addMenu("&Gambar")
+        group = QActionGroup(self)
+        self.tool_actions = {}
+        for text, name, key in (("Pilih", "select", "S"), ("Pad bulat", "round", "P"),
+                ("Pad kotak", "rect", "K"), ("Jalur (bottom)", "track", "J"),
+                ("Garis (top)", "line", "G"), ("Lingkaran / busur (top)", "arc", "L")):
+            a = action(m, text, lambda n=name: self.set_tool(n), key)
+            a.setCheckable(True)
+            group.addAction(a)
+            a.setChecked(name == "select")
+            self.tool_actions[name] = a
+
+        m.addSeparator()
+        a = action(m, "Teks", lambda: self.set_tool("text"), "X")
+        a.setCheckable(True)
+        group.addAction(a)
+        self.tool_actions["text"] = a
+        action(m, "Edit teks / label / nilai…", self.edit_text, "E")
+        m.addSeparator()
+        action(m, "Sisipkan gambar…", self.insert_image, "Ctrl+I")
+        action(m, "Perbesar gambar", lambda: self.scale_image(1.1), "+,=")
+        action(m, "Perkecil gambar", lambda: self.scale_image(1 / 1.1), "-")
+        action(m, "Pindah layer gambar/teks (top/bottom)", self.flip_image_layer, "T")
+
+        m = self.menuBar().addMenu("&Komponen")
+        a = action(m, "Pasang komponen", lambda: self.set_tool("comp"), "C")
+        a.setCheckable(True)
+        group.addAction(a)
+        self.tool_actions["comp"] = a
+        action(m, "Jadikan komponen…", self.make_comp, "Ctrl+M")
+
+        m = self.menuBar().addMenu("&Tampilan")
+        views = QActionGroup(self)
+        for n, name in enumerate(("Semua", "Top", "Bottom"), 1):
+            a = action(m, name, lambda v=name: self.set_view(v), str(n))
+            a.setCheckable(True)
+            views.addAction(a)
+            a.setChecked(n == 1)
+
+        m.addSeparator()
+        for title, attr, key in (("Tampilkan label komponen", "show_labels", "N"),
+                                 ("Tampilkan nilai komponen", "show_vals", "V")):
+            a = QAction(title, self)
+            a.setShortcut(QKeySequence(key))
+            a.setCheckable(True)
+            a.setChecked(True)
+            a.toggled.connect(lambda on, at=attr: (setattr(self, at, on), c.update()))
+            m.addAction(a)
+
+        def bar():
+            self.addToolBarBreak()
+            b = QToolBar()
+            self.addToolBar(b)
+            return b
+        first = bar()
+        def combo(label, values):
+            first.addWidget(QLabel(f" {label} "))
+            w = QComboBox()
+            w.addItems(values)
+            first.addWidget(w)
+            return w
+        self.lib_box = combo("Komponen", list(self.library))
+        self.lib_box.activated.connect(lambda _: self.tool_actions["comp"].trigger())
+        self.grid = combo("Grid (mm)", ["2.54", "1.27", "0.635", "1.0", "0.5"])
+        self.grid.setEditable(True)
+        self.grid.setInsertPolicy(QComboBox.NoInsert)
+        self.grid.setCurrentText("1.27")
+        self.grid_last = 1.27
+        self.grid.currentTextChanged.connect(c.update)
+        self.grid.lineEdit().returnPressed.connect(c.setFocus)
+
+        second = bar()
+        def spin(b, label, value, lo, key=None, hi=500):
+            b.addWidget(QLabel(f" {label} "))
+            s = QDoubleSpinBox()
+            s.setRange(lo, hi)
+            s.setValue(value)
+            s.setSingleStep(0.1)
+            s.setKeyboardTracking(False)
+            if key:
+                s.valueChanged.connect(lambda v, k=key: self.apply(k, v))
+            b.addWidget(s)
+            return s
+        self.bw = spin(first, "Papan L", 50, 5)
+        self.bh = spin(first, "Papan T", 40, 5)
+        self.bw.editingFinished.connect(self.set_board)
+        self.bh.editingFinished.connect(self.set_board)
+        self.width_box = spin(second, "Lebar jalur", 1.0, 0.1, "width")
+        self.pad_w = spin(second, "Pad diameter/lebar", 2.0, 0.3, "w")
+        self.pad_h = spin(second, "Pad tinggi", 2.0, 0.3, "h")
+        self.hole = spin(second, "Lubang", 0.8, 0.0, "hole")
+        third = bar()
+        self.radius = spin(third, "Lingkaran: jari-jari", 5, 0.1, "r")
+        self.start = spin(third, "Sudut awal", 0, 0, "start", 359)
+        self.span = spin(third, "Besar busur", 360, 1, "span", 360)
+        self.img_w = spin(third, "Lebar gambar", 20, 1, "img_w")
+        self.text_size = spin(third, "Tinggi teks", 1.5, 0.5, "size")
+
+    def insert_image(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Pilih gambar", "",
+                                              "Gambar (*.png *.jpg *.jpeg *.bmp)")
+        if not path:
+            return
+        img = QImage(path)
+        if img.isNull():
+            QMessageBox.warning(self, "Gagal", "Gambar tidak bisa dibuka.")
+            return
+        c = self.canvas
+        self.set_tool("select")
+        bw, bh = c.board
+        w = min(bw * 0.6, bh * 0.6 * img.width() / img.height())
+        at = c.snap(QPointF(bw / 2, bh / 2))
+        c.push()
+        c.items.append({"t": "img", "x": at.x(), "y": at.y(), "w": w, "h": w * img.height() / img.width(),
+                        "rot": 0, "layer": "top", "data": encode_image(img)})
+        c.sel = {len(c.items) - 1}
+        self.show_values()
+        c.update()
+
+    def selected_images(self):
+        c = self.canvas
+        return [p for i in c.sel for p in parts(c.items[i]) if p["t"] == "img"]
+
+    def edit_text(self):
+        c = self.canvas
+        if len(c.sel) != 1:
+            self.statusBar().showMessage("Pilih satu teks atau komponen dulu")
+            return
+        it = c.items[next(iter(c.sel))]
+        if it["t"] == "comp":
+            fields = (("name", "Label:"), ("value", "Nilai (mis. 10k, 100uF):"))
+        elif it["t"] == "text":
+            fields = (("text", "Isi teks:"),)
+        else:
+            return
+        new = {}
+        for key, prompt in fields:
+            v, ok = QInputDialog.getText(self, "Edit", prompt, text=it.get(key, ""))
+            if not ok:
+                return
+            new[key] = v.strip()
+        c.push()
+        c.items[next(iter(c.sel))].update(new)
+        c.update()
+
+    def scale_image(self, factor):
+        if self.selected_images():
+            self.canvas.push()
+            for p in self.selected_images():
+                p["w"] *= factor
+                p["h"] *= factor
+            self.show_values()
+            self.canvas.update()
+
+    def flip_image_layer(self):
+        c = self.canvas
+        chosen = lambda: [p for i in c.sel for p in parts(c.items[i]) if p["t"] in ("img", "text")]
+        if chosen():
+            c.push()
+            for p in chosen():
+                p["layer"] = "bottom" if p["layer"] == "top" else "top"
+            self.canvas.update()
+
+    def grid_value(self):
+        try:
+            g = float(self.grid.currentText().replace(",", "."))
+            if 0.05 <= g <= 50:
+                self.grid_last = g
+        except ValueError:
+            pass
+        return self.grid_last
+
+    def set_view(self, name):
+        self.view = name
+        self.canvas.update()
+
+    def set_span(self, v):
+        self.span.setValue(v)
+
+    def set_spin(self, s, v):
+        s.blockSignals(True)
+        s.setValue(v)
+        s.blockSignals(False)
+
+    def set_tool(self, name):
+        c = self.canvas
+        c.finish_path()
+        c.tool = name
+        c.sel.clear()
+        self.tool_actions[name].setChecked(True)
+        self.statusBar().showMessage("Alat: " + self.tool_actions[name].text())
+        c.setFocus()
+        c.update()
+
+    def apply(self, key, v):
+        """Ubah ukuran objek yang sedang dipilih."""
+        c = self.canvas
+        if not c.sel:
+            return
+        c.push()
+        for i in c.sel:
+            for p in parts(c.items[i]):
+                if key == "width" and p["t"] == "track":
+                    p["w"] = v
+                elif key == "size" and p["t"] == "text":
+                    p["size"] = v
+                elif key == "img_w" and p["t"] == "img":
+                    p["h"] *= v / p["w"]
+                    p["w"] = v
+                elif key in ("r", "start", "span") and p["t"] == "arc":
+                    p[key] = v
+                elif key in ("w", "h", "hole") and p["t"] == "pad":
+                    p[key] = v
+                    if key == "w" and p["shape"] == "round":
+                        p["h"] = v
+        c.update()
+
+    def show_values(self):
+        found = {}
+        for i in self.canvas.sel:
+            for p in parts(self.canvas.items[i]):
+                found.setdefault(p["t"], p)
+        values = []
+        if "pad" in found:
+            values += [(self.pad_w, found["pad"]["w"]), (self.pad_h, found["pad"]["h"]),
+                       (self.hole, found["pad"]["hole"])]
+        if "track" in found:
+            values.append((self.width_box, found["track"]["w"]))
+        if "arc" in found:
+            a = found["arc"]
+            values += [(self.radius, a["r"]), (self.start, a["start"]), (self.span, a["span"])]
+        if "img" in found:
+            values.append((self.img_w, found["img"]["w"]))
+        if "text" in found:
+            values.append((self.text_size, found["text"]["size"]))
+        for s, v in values:
+            self.set_spin(s, v)
+
+    def make_comp(self):
+        c = self.canvas
+        chosen = {i for i in c.sel if c.items[i]["t"] != "track"}
+        ps = [copy.deepcopy(p) for i in sorted(chosen) for p in parts(c.items[i])]
+        pads = [p for p in ps if p["t"] == "pad"]
+        if not pads:
+            QMessageBox.information(self, "Jadikan komponen",
+                "Pilih dulu pad dan garisnya (Shift+klik).")
+            return
+        name, ok = QInputDialog.getText(self, "Komponen baru", "Nama komponen:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        if name in self.library and QMessageBox.question(
+                self, "Sudah ada", f"Timpa komponen {name}?") != QMessageBox.Yes:
+            return
+        prefix, ok = QInputDialog.getText(self, "Komponen baru", "Awalan label (R, C, U, ...):", text="U")
+        if not ok:
+            return
+        ox, oy = pads[0]["x"], pads[0]["y"]
+        rel = {"t": "comp", "parts": ps}
+        transform(rel, lambda x, y: (x - ox, y - oy))
+        self.library[name] = {"prefix": prefix.strip() or "U", "parts": ps}
+        try:
+            LIB_FILE.parent.mkdir(parents=True, exist_ok=True)
+            LIB_FILE.write_text(json.dumps(self.library))
+        except OSError as err:
+            QMessageBox.warning(self, "Gagal menyimpan library", str(err))
+        if self.lib_box.findText(name) < 0:
+            self.lib_box.addItem(name)
+        self.lib_box.setCurrentText(name)
+        c.push()
+        c.items = [it for i, it in enumerate(c.items) if i not in chosen]
+        c.sel.clear()
+        c.rot = 0
+        c.items.append(c.new_comp(QPointF(ox, oy)))
+        c.update()
+
+    def set_board(self):
+        new = [self.bw.value(), self.bh.value()]
+        if new != self.canvas.board:
+            self.canvas.push()
+            self.canvas.board = new
+            self.canvas.update()
+
+    def sync_board(self):
+        self.bw.setValue(self.canvas.board[0])
+        self.bh.setValue(self.canvas.board[1])
+
+    def ask_path(self, save, ext):
+        dialog = QFileDialog.getSaveFileName if save else QFileDialog.getOpenFileName
+        path, _ = dialog(self, "Pilih file", "", f"*.{ext}")
+        if path and save and not path.lower().endswith("." + ext):
+            path += "." + ext
+        return path
+
+    def snapshot(self):
+        return json.dumps({"board": self.canvas.board, "items": self.canvas.items}, sort_keys=True)
+
+    def set_file(self, path):
+        self.file_path = path
+        self.setWindowTitle(f"{Path(path).name} - PCB Sederhana")
+
+    def closeEvent(self, event):
+        event.accept() if self.confirm_discard() else event.ignore()
+
+    def confirm_discard(self):
+        self.canvas.finish_path()
+        if self.snapshot() == self.saved:
+            return True
+        box_ = QMessageBox(QMessageBox.Warning, "Perubahan belum disimpan",
+                           "Perubahan belum disimpan. Simpan dulu?", parent=self)
+        save = box_.addButton("Simpan", QMessageBox.AcceptRole)
+        discard = box_.addButton("Tidak simpan", QMessageBox.DestructiveRole)
+        cancel = box_.addButton("Batal", QMessageBox.RejectRole)
+        box_.setDefaultButton(save)
+        box_.setEscapeButton(cancel)
+        box_.exec()
+        clicked = box_.clickedButton()
+        return clicked == discard or (clicked == save and self.save_file())
+
+    def save_as(self):
+        path = self.ask_path(True, "json")
+        return bool(path) and self.save_to(path)
+
+    def save_file(self):
+        return self.save_to(self.file_path) if self.file_path else self.save_as()
+
+    def save_to(self, path):
+        if path:
+            try:
+                data = self.snapshot()
+                Path(path).write_text(data)
+                self.saved = data
+                self.set_file(path)
+                self.statusBar().showMessage(f"Tersimpan: {path}")
+                return True
+            except OSError as err:
+                QMessageBox.warning(self, "Gagal menyimpan", str(err))
+        return False
+
+    def open_file(self):
+        if not self.confirm_discard():
+            return
+        path = self.ask_path(False, "json")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text())
+            items, board = data["items"], data["board"]
+        except (OSError, ValueError, KeyError) as err:
+            QMessageBox.warning(self, "Gagal membuka", str(err))
+            return
+        c = self.canvas
+        c.items, c.board, c.path = items, board, []
+        c.undo_stack.clear()  # undo tidak boleh membawa isi file lama ke file ini
+        c.redo_stack.clear()
+        c.sel.clear()
+        self.sync_board()
+        self.saved = self.snapshot()
+        self.set_file(path)
+        c.update()
+
+    def export_options(self):
+        d = QDialog(self)
+        d.setWindowTitle("Export PDF")
+        layout = QVBoxLayout(d)
+        checks = [QCheckBox("Sembunyikan pad di layer top"),
+                  QCheckBox("Mirror halaman top"), QCheckBox("Mirror halaman bottom"),
+                  QCheckBox("Cetak label komponen"), QCheckBox("Cetak nilai komponen")]
+        checks[3].setChecked(self.show_labels)
+        checks[4].setChecked(self.show_vals)
+        for check in checks:
+            layout.addWidget(check)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(d.accept)
+        buttons.rejected.connect(d.reject)
+        layout.addWidget(buttons)
+        return [x.isChecked() for x in checks] if d.exec() else None
+
+    def export_pdf(self):
+        self.canvas.finish_path()
+        options = self.export_options()
+        if options is None:
+            return
+        path = self.ask_path(True, "pdf")
+        if not path:
+            return
+        hide_pads, mirror_top, mirror_bottom, labels, values = options
+        w, h = self.canvas.board
+        pdf = QPdfWriter(path)
+        if w <= 190 and h <= 277:
+            pdf.setPageSize(QPageSize(QPageSize.A4))
+        else:
+            pdf.setPageSize(QPageSize(QSizeF(w + 20, h + 20), QPageSize.Millimeter))
+        pdf.setPageMargins(QMarginsF(0, 0, 0, 0))
+        pdf.setResolution(1200)
+        qp = QPainter()
+        if not qp.begin(pdf):
+            QMessageBox.warning(self, "Gagal export", "File PDF tidak bisa ditulis.")
+            return
+        qp.setRenderHint(QPainter.Antialiasing)
+        # Halaman 1: bottom (jalur + pad). Halaman 2: top (komponen).
+        pages = [(mirror_bottom, dict(silk=False)),
+                 (mirror_top, dict(tracks=False, pads=not hide_pads, labels=labels, values=values))]
+        for n, (mirror, layers) in enumerate(pages):
+            if n:
+                pdf.newPage()
+            qp.save()
+            qp.scale(1200 / 25.4, 1200 / 25.4)
+            qp.translate(10, 10)
+            if mirror:
+                qp.translate(w, 0)
+                qp.scale(-1, 1)
+            qp.setClipRect(QRectF(-.2, -.2, w + .4, h + .4))
+            draw(qp, self.canvas.items, **layers)
+            outline = QPainterPath()
+            outline.addRect(QRectF(0, 0, w, h))
+            qp.strokePath(outline, QPen(QColor("black"), 0.2))
+            qp.restore()
+        qp.end()
+        self.statusBar().showMessage(f"PDF tersimpan: {path}")
+
+if __name__ == "__main__":
+    QLocale.setDefault(QLocale.c())  # desimal pakai titik
+    app = QApplication(sys.argv)
+    win = Window()
+    win.show()
+    sys.exit(app.exec())
