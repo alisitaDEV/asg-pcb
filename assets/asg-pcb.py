@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
     QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
     QToolBar, QVBoxLayout, QWidget)
 
-LIB_FILE = Path.home() / ".config/pcbku/library.json"
+LIB_FILE = Path(__file__).resolve().parent / "library.json"
 
 def pad(x, y, shape="round", w=2.5, h=2.5, hole=0.8):
     return {"t": "pad", "shape": shape, "x": x, "y": y, "w": w, "h": h, "hole": hole}
