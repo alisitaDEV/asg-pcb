@@ -8,7 +8,6 @@ ASSETS_DIR="$SCRIPT_DIR/assets"
 TARGET_DIR="$HOME/Apps/$APP_ID"
 DESKTOP_DIR="$HOME/.local/share/applications"
 DESKTOP_FILE="$DESKTOP_DIR/$APP_ID.desktop"
-LIB_DIR="$HOME/.config/pcbku"
 VENV="$TARGET_DIR/venv"
 
 die() { echo "Error: $*" >&2; exit 1; }
@@ -32,14 +31,14 @@ else
     echo "Peringatan: ikon $APP_ID.png tidak ditemukan."
 fi
 
-# Library komponen ke $HOME/.config/pcbku: timpa dengan yang baru, yang lama dicadangkan
+# Library komponen ke folder aplikasi yang sama dengan skrip: timpa dengan yang baru, yang lama dicadangkan
 if [ -f "$ASSETS_DIR/library.json" ]; then
-    mkdir -p "$LIB_DIR"
-    if [ -f "$LIB_DIR/library.json" ]; then
-        cp "$LIB_DIR/library.json" "$LIB_DIR/library.backup-$(date +%Y%m%d-%H%M%S).json"
+    if [ -f "$TARGET_DIR/library.json" ]; then
+        cp "$TARGET_DIR/library.json" "$TARGET_DIR/library.backup-$(date +%Y%m%d-%H%M%S).json"
     fi
-    cp -f "$ASSETS_DIR/library.json" "$LIB_DIR/"
+    cp -f "$ASSETS_DIR/library.json" "$TARGET_DIR/"
 fi
+
 
 # 2. Buat venv di komputer ini (venv tidak boleh disalin antar komputer)
 echo "[2/4] Menyiapkan Python dan PySide6 ..."
