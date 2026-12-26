@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 
 LIB_FILE = Path.home() / ".config/pcbku/library.json"
 
-def pad(x, y, shape="round", w=2.0, h=2.0, hole=0.8):
+def pad(x, y, shape="round", w=2.5, h=2.5, hole=0.8):
     return {"t": "pad", "shape": shape, "x": x, "y": y, "w": w, "h": h, "hole": hole}
 
 def line(*pts):
@@ -518,11 +518,11 @@ class Window(QMainWindow):
             return w
         self.lib_box = combo("Komponen", list(self.library))
         self.lib_box.activated.connect(lambda _: self.tool_actions["comp"].trigger())
-        self.grid = combo("Grid (mm)", ["2.54", "1.27", "0.635", "1.0", "0.5"])
+        self.grid = combo("Grid (mm)", ["2.0", "1.5", "1.0", "0.5", "0.1"])
         self.grid.setEditable(True)
         self.grid.setInsertPolicy(QComboBox.NoInsert)
-        self.grid.setCurrentText("1.27")
-        self.grid_last = 1.27
+        self.grid.setCurrentText("1.0")
+        self.grid_last = 1.0
         self.grid.currentTextChanged.connect(c.update)
         self.grid.lineEdit().returnPressed.connect(c.setFocus)
 
