@@ -32,10 +32,13 @@ else
     echo "Peringatan: ikon $APP_ID.png tidak ditemukan."
 fi
 
-# Library komponen: jangan menimpa milik pengguna
-if [ -f "$ASSETS_DIR/library.json" ] && [ ! -f "$LIB_DIR/library.json" ]; then
+# Library komponen ke $HOME/.config/pcbku: timpa dengan yang baru, yang lama dicadangkan
+if [ -f "$ASSETS_DIR/library.json" ]; then
     mkdir -p "$LIB_DIR"
-    cp "$ASSETS_DIR/library.json" "$LIB_DIR/"
+    if [ -f "$LIB_DIR/library.json" ]; then
+        cp "$LIB_DIR/library.json" "$LIB_DIR/library.backup-$(date +%Y%m%d-%H%M%S).json"
+    fi
+    cp -f "$ASSETS_DIR/library.json" "$LIB_DIR/"
 fi
 
 # 2. Buat venv di komputer ini (venv tidak boleh disalin antar komputer)
