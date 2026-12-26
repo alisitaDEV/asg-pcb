@@ -29,8 +29,8 @@ def builtin():
     dip = [pad(x, i * 2.54, "rect" if (x, i) == (0, 0) else "round", 1.8, 1.8)
            for x in (0, 7.62) for i in range(4)]
     return {
-        "Resistor": {"prefix": "R", "parts": [pad(0, 0), pad(10.16, 0), box(2.54, -1.27, 7.62, 1.27),
-                     line((1, 0), (2.54, 0)), line((7.62, 0), (9.16, 0))]},
+        "Resistor": {"prefix": "R", "parts": [{"t": "pad", "shape": "round", "x": 0.0, "y": 0.0, "w": 2.5, "h": 2.5, "hole": 0.8}, {"t": "pad", "shape": "round", "x": 8.0, "y": 0.0, "w": 2.5, "h": 2.5, "hole": 0.8}, {"t": "arc", "x": 1.5, "y": 0.0, "r": 1.3, "start": 60.0, "span": 240.0, "w": 0.25}, {"t": "arc", "x": 6.5, "y": 0.0, "r": 1.3, "start": 240.0, "span": 240.0, "w": 0.25}, {"t": "line", "pts": [[2.200000000000001, -1.0999999999999996], [5.800000000000001, -1.0999999999999996]], "w": 0.25}, {"t": "line", "pts": [[2.200000000000001, 1.1000000000000014], [5.800000000000001, 1.1000000000000014]], "w": 0.25}]},
+        "Capasitor": {"prefix": "C", "parts": [{"t": "pad", "shape": "round", "x": 0.0, "y": 0.0, "w": 2.5, "h": 2.5, "hole": 0.8}, {"t": "pad", "shape": "round", "x": 5.0, "y": 0.0, "w": 2.5, "h": 2.5, "hole": 0.8}, {"t": "arc", "x": 5.0, "y": 0.0, "r": 1.8, "start": 270.0, "span": 180.0, "w": 0.25}, {"t": "arc", "x": 0.0, "y": 0.0, "r": 1.8, "start": 90.0, "span": 180.0, "w": 0.25}, {"t": "line", "pts": [[0.0, -1.799999999999999], [5.0, -1.799999999999999]], "w": 0.25}, {"t": "line", "pts": [[5.0, 1.8000000000000007], [0.0, 1.8000000000000007]], "w": 0.25}]},
         "Elco": {"prefix": "C", "parts": [pad(0, 0, "rect"), pad(2.54, 0), circle(1.27, 0, 3.0)]},
         "LED 5mm": {"prefix": "D", "parts": [pad(0, 0, "rect"), pad(2.54, 0), circle(1.27, 0, 2.7)]},
         "IC DIP-8": {"prefix": "U", "parts": dip + [box(1.27, -1.27, 6.35, 8.89),
@@ -246,7 +246,7 @@ class Canvas(QWidget):
     def new_comp(self, at):
         name = self.win.lib_box.currentText()
         entry = self.win.library[name]
-        it = {"t": "comp", "name": "", "parts": copy.deepcopy(entry["parts"])}
+        it = {"t": "comp", "name": "", "lib": name, "parts": copy.deepcopy(entry["parts"])}
         for _ in range(self.rot % 4):
             transform(it, lambda x, y: (-y, x), True)
         transform(it, lambda x, y: (x + at.x(), y + at.y()))
@@ -419,6 +419,7 @@ class Window(QMainWindow):
         self.canvas = c = Canvas(self)
         self.setCentralWidget(c)
         self.file_path = None
+        self.last_split = ""
         self.saved = self.snapshot()
 
         self.view = "Semua"
@@ -482,6 +483,8 @@ class Window(QMainWindow):
         group.addAction(a)
         self.tool_actions["comp"] = a
         action(m, "Jadikan komponen…", self.make_comp, "Ctrl+M")
+        action(m, "Pecah komponen (untuk diedit)", self.split_comp, "Ctrl+B")
+        action(m, "Hapus dari library…", self.delete_from_library)
 
         m = self.menuBar().addMenu("&Tampilan")
         views = QActionGroup(self)
@@ -690,6 +693,44 @@ class Window(QMainWindow):
         for s, v in values:
             self.set_spin(s, v)
 
+    def split_comp(self):
+        c = self.canvas
+        chosen = {i for i in c.sel if c.items[i]["t"] == "comp"}
+        if not chosen:
+            self.statusBar().showMessage("Pilih komponen dulu")
+            return
+        c.push()
+        first = c.items[min(chosen)]
+        self.last_split = first.get("lib", "")
+        loose = [p for i in sorted(chosen) for p in copy.deepcopy(c.items[i]["parts"])]
+        rest = [it for i, it in enumerate(c.items) if i not in chosen]
+        c.items = rest + loose
+        c.sel = set()  # agar tiap bagian bisa dipilih sendiri
+        c.update()
+        self.statusBar().showMessage("Komponen dipecah. Edit, pilih semua bagiannya, lalu Ctrl+M")
+
+    def save_library(self):
+        try:
+            LIB_FILE.parent.mkdir(parents=True, exist_ok=True)
+            LIB_FILE.write_text(json.dumps(self.library))
+        except OSError as err:
+            QMessageBox.warning(self, "Gagal menyimpan library", str(err))
+
+    def delete_from_library(self):
+        name = self.lib_box.currentText()
+        original = builtin().get(name)
+        question = (f"Kembalikan {name} ke bentuk bawaan?" if original
+                    else f"Hapus {name} dari library?")
+        if QMessageBox.question(self, "Library", question) != QMessageBox.Yes:
+            return
+        if original:
+            self.library[name] = original
+        else:
+            del self.library[name]
+            self.lib_box.removeItem(self.lib_box.currentIndex())
+        self.save_library()
+        self.canvas.update()
+
     def make_comp(self):
         c = self.canvas
         chosen = {i for i in c.sel if c.items[i]["t"] != "track"}
@@ -699,25 +740,22 @@ class Window(QMainWindow):
             QMessageBox.information(self, "Jadikan komponen",
                 "Pilih dulu pad dan garisnya (Shift+klik).")
             return
-        name, ok = QInputDialog.getText(self, "Komponen baru", "Nama komponen:")
+        name, ok = QInputDialog.getText(self, "Simpan komponen", "Nama komponen:",
+                                        text=self.last_split)
         name = name.strip()
         if not ok or not name:
             return
         if name in self.library and QMessageBox.question(
                 self, "Sudah ada", f"Timpa komponen {name}?") != QMessageBox.Yes:
             return
-        prefix, ok = QInputDialog.getText(self, "Komponen baru", "Awalan label (R, C, U, ...):", text="U")
+        prefix, ok = QInputDialog.getText(self, "Komponen baru", "Awalan label (R, C, U, ...):", text=self.library.get(name, {}).get("prefix", "U"))
         if not ok:
             return
         ox, oy = pads[0]["x"], pads[0]["y"]
         rel = {"t": "comp", "parts": ps}
         transform(rel, lambda x, y: (x - ox, y - oy))
         self.library[name] = {"prefix": prefix.strip() or "U", "parts": ps}
-        try:
-            LIB_FILE.parent.mkdir(parents=True, exist_ok=True)
-            LIB_FILE.write_text(json.dumps(self.library))
-        except OSError as err:
-            QMessageBox.warning(self, "Gagal menyimpan library", str(err))
+        self.save_library()
         if self.lib_box.findText(name) < 0:
             self.lib_box.addItem(name)
         self.lib_box.setCurrentText(name)
