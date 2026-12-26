@@ -128,6 +128,74 @@ def path_of(it):
             p.lineTo(*pt)
     return p
 
+def copper_shape(p):
+    """Bentuk tembaga sebenarnya dari pad atau jalur."""
+    if p["t"] == "pad":
+        return path_of(p)
+    s = QPainterPathStroker()
+    s.setWidth(p["w"])
+    s.setCapStyle(Qt.RoundCap)
+    s.setJoinStyle(Qt.RoundJoin)
+    return s.createStroke(path_of(p))
+
+@lru_cache(maxsize=32)
+def connected_cached(key):
+    nodes, seeds = json.loads(key)
+    shapes = [copper_shape(p) for p in nodes]
+    found, todo = set(seeds), list(seeds)
+    while todo:
+        a = shapes[todo.pop()]
+        for i, b in enumerate(shapes):
+            if i not in found and a.boundingRect().intersects(b.boundingRect()) and a.intersects(b):
+                found.add(i)
+                todo.append(i)
+    return frozenset(found)
+
+def linked_to(all_parts, seeds):
+    """Semua pad/jalur yang tersambung (langsung atau berantai) ke seeds."""
+    nodes = [p for p in all_parts if p["t"] in ("pad", "track")]
+    ids = {id(p) for p in seeds}
+    start = [i for i, p in enumerate(nodes) if id(p) in ids]
+    plain = [{k: v for k, v in p.items() if k != "gnd"} for p in nodes]
+    return [nodes[i] for i in connected_cached(json.dumps([plain, start]))]
+
+@lru_cache(maxsize=32)
+def pour_cached(key):
+    pts, gap, obstacles = json.loads(key)
+    area = path_of({"t": "line", "pts": pts})
+    area.closeSubpath()
+    if gap <= 0:
+        return area
+    limit = area.boundingRect()
+    for p in obstacles:
+        if p["t"] == "pad":
+            q = dict(p, w=p["w"] + 2 * gap, h=p["h"] + 2 * gap)
+            cut = path_of(q)
+        elif p["t"] == "track":
+            s = QPainterPathStroker()
+            s.setWidth(p["w"] + 2 * gap)
+            s.setCapStyle(Qt.RoundCap)
+            s.setJoinStyle(Qt.RoundJoin)
+            cut = s.createStroke(path_of(p))
+        else:  # teks / gambar di layer bottom
+            cut = QPainterPath()
+            cut.addRect(path_of(p).boundingRect().adjusted(-gap, -gap, gap, gap))
+        if cut.boundingRect().intersects(limit):
+            area = area.subtracted(cut)
+    return area
+
+def pour_path(poly, flat):
+    """Area polygon dikurangi jarak isolasi di sekitar objek non-ground."""
+    every = [p for p, _, _ in flat]
+    ground = {id(p) for p in linked_to(every, [p for p in every if p.get("gnd")])}
+    obstacles = []
+    for p in every:
+        if id(p) in ground or p.get("gnd"):
+            continue
+        if p["t"] in ("pad", "track") or (p["t"] in ("text", "img") and p["layer"] == "bottom"):
+            obstacles.append({k: v for k, v in p.items() if k != "data"})
+    return pour_cached(json.dumps([poly["pts"], poly["gap"], obstacles]))
+
 def bounds(it):
     r = QRectF()
     for p in parts(it):
@@ -135,11 +203,16 @@ def bounds(it):
     return r
 
 def draw(qp, items, sel=(), tracks=True, pads=True, silk=True,
-         copper="#000000", pad_color="#000000", ink="#000000", hole="#ffffff", labels=True, values=True):
+         copper="#000000", pad_color="#000000", ink="#000000", hole="#ffffff", labels=True, values=True,
+         pour=None):
     flat = [(p, i in sel, it) for i, it in enumerate(items) for p in parts(it)]
     mark = lambda s, c: QColor("#ffd84d" if s else c)
     def stroke(p, color):
         qp.strokePath(path_of(p), QPen(color, p["w"], Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    if tracks:
+        for p, s, _ in flat:
+            if p["t"] == "poly":
+                qp.fillPath(pour_path(p, flat), mark(s, pour or copper))
     for p, s, _ in flat:  # gambar digambar paling bawah
         if p["t"] == "img" and (silk if p["layer"] == "top" else tracks):
             qp.save()
@@ -217,11 +290,14 @@ class Canvas(QWidget):
             self.update()
 
     def finish_path(self):
-        if len(self.path) > 1:
+        if len(self.path) > (2 if self.tool == "poly" else 1):
             self.push()
             kind = self.tool
             w = self.win.width_box.value() if kind == "track" else 0.25
-            self.items.append({"t": kind, "pts": self.path, "w": w})
+            item = {"t": kind, "pts": self.path, "w": w}
+            if kind == "poly":
+                item["gap"] = self.win.gap.value()
+            self.items.append(item)
         self.path = []
         self.update()
 
@@ -231,12 +307,14 @@ class Canvas(QWidget):
             score = 0
             for p in parts(it):
                 shape = path_of(p)
-                if p["t"] not in ("pad", "img", "text"):
+                if p["t"] == "poly":
+                    shape.closeSubpath()
+                elif p["t"] not in ("pad", "img", "text"):
                     s = QPainterPathStroker()
                     s.setWidth(max(p["w"], 0.8))
                     shape = s.createStroke(shape)
                 if shape.contains(pt):
-                    score = max(score, {"pad": 4, "track": 3, "line": 2, "arc": 2, "img": 1, "text": 2}[p["t"]])
+                    score = max(score, {"pad": 4, "track": 3, "line": 2, "arc": 2, "img": 1, "text": 2, "poly": 0.5}[p["t"]])
             if it["t"] == "comp" and bounds(it).contains(pt):
                 score = max(score, 1)
             if score and score >= best[0]:
@@ -278,15 +356,28 @@ class Canvas(QWidget):
                 for iy in range(int(h / g) + 1):
                     qp.drawPoint(QPointF(ix * g, iy * g))
         view = self.win.view
-        colors = dict(copper="#4f8fd9", pad_color="#d9a84b", ink="#f2f2f2", hole="#1c2226")
+        colors = dict(copper="#4f8fd9", pad_color="#d9a84b", ink="#f2f2f2", hole="#1c2226", pour="#356a9c")
         draw(qp, self.items, self.sel, tracks=view != "Top", silk=view != "Bottom",
              labels=self.win.show_labels, values=self.win.show_vals, **colors)
+        if view != "Top":  # tanda pad/jalur yang tersambung ground
+            qp.setBrush(Qt.NoBrush)
+            qp.setPen(QPen(QColor("#5dff7a"), 0.25))
+            for it in self.items:
+                for p in parts(it):
+                    if not p.get("gnd"):
+                        continue
+                    if p["t"] == "pad":
+                        qp.drawPath(path_of(p))
+                    else:
+                        qp.strokePath(path_of(p), QPen(QColor("#5dff7a"), 0.2, Qt.DashLine))
         qp.setOpacity(0.5)
         if self.path and self.tool == "arc":
             draw(qp, [self.new_arc(self.cursor_mm)], **colors)
         elif self.path:
             pts = self.path + [[self.cursor_mm.x(), self.cursor_mm.y()]]
             width = self.win.width_box.value() if self.tool == "track" else 0.25
+            if self.tool == "poly":
+                pts.append(self.path[0])
             qp.strokePath(path_of({"t": "line", "pts": pts}),
                           QPen(QColor("white"), width, Qt.SolidLine, Qt.RoundCap))
         if self.tool == "comp":
@@ -298,7 +389,10 @@ class Canvas(QWidget):
         if e.button() == Qt.MiddleButton:
             self.pan = e.position()
         elif e.button() == Qt.RightButton:
-            self.finish_path()
+            if self.tool == "comp":
+                self.win.set_tool("select")  # sama seperti tekan S
+            else:
+                self.finish_path()
         elif self.tool == "select":
             i = self.hit(raw)
             if e.modifiers() & Qt.ShiftModifier:
@@ -325,9 +419,11 @@ class Canvas(QWidget):
                 self.items.append(arc)
                 self.win.set_spin(self.win.radius, arc["r"])
                 self.path = []
-        elif self.tool in ("track", "line"):
+        elif self.tool in ("track", "line", "poly"):
             pt = [p.x(), p.y()]
-            if not self.path or self.path[-1] != pt:
+            if self.tool == "poly" and len(self.path) > 2 and pt == self.path[0]:
+                self.finish_path()  # klik titik awal = tutup polygon
+            elif not self.path or self.path[-1] != pt:
                 self.path.append(pt)
         else:
             self.push()
@@ -338,6 +434,32 @@ class Canvas(QWidget):
                 h = w if self.tool == "round" else self.win.pad_h.value()
                 self.items.append(pad(p.x(), p.y(), self.tool, w, h, self.win.hole.value()))
         self.update()
+
+    def mouseDoubleClickEvent(self, e):
+        if self.tool != "select" or e.button() != Qt.LeftButton:
+            self.mousePressEvent(e)
+            return
+        pt = self.to_mm(e.position())
+        flat = [p for it in self.items for p in parts(it)]
+        for kind in ("pad", "track"):  # pad diutamakan
+            for p in reversed(flat):
+                if p["t"] != kind:
+                    continue
+                shape = path_of(p)
+                if kind == "track":
+                    s = QPainterPathStroker()
+                    s.setWidth(max(p["w"], 0.8))
+                    shape = s.createStroke(shape)
+                if shape.contains(pt):
+                    self.drag = None
+                    self.push()
+                    # seluruh rangkaian yang tersambung ikut diubah
+                    group = linked_to(flat, [p])
+                    on = not any(q.get("gnd") for q in group)
+                    for q in group:
+                        q["gnd"] = on
+                    self.update()
+                    return
 
     def mouseMoveEvent(self, e):
         if self.pan is not None:
@@ -458,7 +580,8 @@ class Window(QMainWindow):
         self.tool_actions = {}
         for text, name, key in (("Pilih", "select", "S"), ("Pad bulat", "round", "P"),
                 ("Pad kotak", "rect", "K"), ("Jalur (bottom)", "track", "J"),
-                ("Garis (top)", "line", "G"), ("Lingkaran / busur (top)", "arc", "L")):
+                ("Garis (top)", "line", "G"), ("Lingkaran / busur (top)", "arc", "L"),
+                ("Polygon / ground (bottom)", "poly", "O")):
             a = action(m, text, lambda n=name: self.set_tool(n), key)
             a.setCheckable(True)
             group.addAction(a)
@@ -543,8 +666,8 @@ class Window(QMainWindow):
         self.bw.editingFinished.connect(self.set_board)
         self.bh.editingFinished.connect(self.set_board)
         self.width_box = spin(second, "Lebar jalur", 1.0, 0.1, "width")
-        self.pad_w = spin(second, "Pad diameter/lebar", 2.0, 0.3, "w")
-        self.pad_h = spin(second, "Pad tinggi", 2.0, 0.3, "h")
+        self.pad_w = spin(second, "Pad diameter/lebar", 2.5, 0.3, "w")
+        self.pad_h = spin(second, "Pad tinggi", 2.5, 0.3, "h")
         self.hole = spin(second, "Lubang", 0.8, 0.0, "hole")
         third = bar()
         self.radius = spin(third, "Lingkaran: jari-jari", 5, 0.1, "r")
@@ -552,6 +675,7 @@ class Window(QMainWindow):
         self.span = spin(third, "Besar busur", 360, 1, "span", 360)
         self.img_w = spin(third, "Lebar gambar", 20, 1, "img_w")
         self.text_size = spin(third, "Tinggi teks", 1.5, 0.5, "size")
+        self.gap = spin(third, "Jarak isolasi", 0, 0, "gap", 10)
 
     def insert_image(self):
         path, _ = QFileDialog.getOpenFileName(self, "Pilih gambar", "",
@@ -659,6 +783,8 @@ class Window(QMainWindow):
             for p in parts(c.items[i]):
                 if key == "width" and p["t"] == "track":
                     p["w"] = v
+                elif key == "gap" and p["t"] == "poly":
+                    p["gap"] = v
                 elif key == "size" and p["t"] == "text":
                     p["size"] = v
                 elif key == "img_w" and p["t"] == "img":
@@ -690,6 +816,8 @@ class Window(QMainWindow):
             values.append((self.img_w, found["img"]["w"]))
         if "text" in found:
             values.append((self.text_size, found["text"]["size"]))
+        if "poly" in found:
+            values.append((self.gap, found["poly"]["gap"]))
         for s, v in values:
             self.set_spin(s, v)
 
@@ -733,8 +861,10 @@ class Window(QMainWindow):
 
     def make_comp(self):
         c = self.canvas
-        chosen = {i for i in c.sel if c.items[i]["t"] != "track"}
+        chosen = {i for i in c.sel if c.items[i]["t"] not in ("track", "poly")}
         ps = [copy.deepcopy(p) for i in sorted(chosen) for p in parts(c.items[i])]
+        for p in ps:
+            p.pop("gnd", None)
         pads = [p for p in ps if p["t"] == "pad"]
         if not pads:
             QMessageBox.information(self, "Jadikan komponen",
