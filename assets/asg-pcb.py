@@ -28,16 +28,7 @@ def circle(cx, cy, r):
 def builtin():
     dip = [pad(x, i * 2.54, "rect" if (x, i) == (0, 0) else "round", 1.8, 1.8)
            for x in (0, 7.62) for i in range(4)]
-    return {
-        "Resistor": {"prefix": "R", "parts": [{"t": "pad", "shape": "round", "x": 0.0, "y": 0.0, "w": 2.5, "h": 2.5, "hole": 0.8}, {"t": "pad", "shape": "round", "x": 8.0, "y": 0.0, "w": 2.5, "h": 2.5, "hole": 0.8}, {"t": "arc", "x": 1.5, "y": 0.0, "r": 1.3, "start": 60.0, "span": 240.0, "w": 0.25}, {"t": "arc", "x": 6.5, "y": 0.0, "r": 1.3, "start": 240.0, "span": 240.0, "w": 0.25}, {"t": "line", "pts": [[2.200000000000001, -1.0999999999999996], [5.800000000000001, -1.0999999999999996]], "w": 0.25}, {"t": "line", "pts": [[2.200000000000001, 1.1000000000000014], [5.800000000000001, 1.1000000000000014]], "w": 0.25}]},
-        "Capasitor": {"prefix": "C", "parts": [{"t": "pad", "shape": "round", "x": 0.0, "y": 0.0, "w": 2.5, "h": 2.5, "hole": 0.8}, {"t": "pad", "shape": "round", "x": 5.0, "y": 0.0, "w": 2.5, "h": 2.5, "hole": 0.8}, {"t": "arc", "x": 5.0, "y": 0.0, "r": 1.8, "start": 270.0, "span": 180.0, "w": 0.25}, {"t": "arc", "x": 0.0, "y": 0.0, "r": 1.8, "start": 90.0, "span": 180.0, "w": 0.25}, {"t": "line", "pts": [[0.0, -1.799999999999999], [5.0, -1.799999999999999]], "w": 0.25}, {"t": "line", "pts": [[5.0, 1.8000000000000007], [0.0, 1.8000000000000007]], "w": 0.25}]},
-        "Elco": {"prefix": "C", "parts": [pad(0, 0, "rect"), pad(2.54, 0), circle(1.27, 0, 3.0)]},
-        "LED 5mm": {"prefix": "D", "parts": [pad(0, 0, "rect"), pad(2.54, 0), circle(1.27, 0, 2.7)]},
-        "IC DIP-8": {"prefix": "U", "parts": dip + [box(1.27, -1.27, 6.35, 8.89),
-                     line((3.0, -1.27), (3.81, -0.4), (4.62, -1.27))]},
-        "Header 1x4": {"prefix": "J", "parts": [pad(i * 2.54, 0, "rect" if i == 0 else "round", 1.8, 1.8)
-                       for i in range(4)] + [box(-1.27, -1.27, 8.89, 1.27)]},
-    }
+    return {}
 
 @lru_cache(maxsize=64)
 def image_of(data, color):
@@ -266,7 +257,8 @@ class Canvas(QWidget):
         self.sel, self.path = set(), []
         self.tool, self.scale, self.off = "select", 10.0, QPointF(30, 30)
         self.cursor_mm, self.rot = QPointF(), 0
-        self.drag = self.pan = None
+        self.drag = self.pan = self.band = None
+        self.hfirst = True  # arah awal jalur: mendatar dulu atau tegak dulu
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
 
@@ -288,6 +280,33 @@ class Canvas(QWidget):
             self.sel.clear()
             self.win.sync_board()
             self.update()
+
+    def route(self, end):
+        """Titik-titik baru dari ujung jalur ke end, dengan belokan 45 derajat."""
+        end = [end.x(), end.y()]
+        if self.tool != "track" or not self.win.auto45:
+            return [end]
+        (x1, y1), (x2, y2) = self.path[-1], end
+        dx, dy = x2 - x1, y2 - y1
+        c = min(self.win.chamfer.value(), abs(dx), abs(dy))
+        cx, cy = math.copysign(c, dx), math.copysign(c, dy)
+        if self.hfirst:
+            mid = [[x2 - cx, y1], [x2, y1 + cy]]
+        else:
+            mid = [[x1, y2 - cy], [x1 + cx, y2]]
+        out = [self.path[-1]]
+        for q in mid + [end]:
+            if math.dist(q, out[-1]) > 1e-6:
+                out.append(q)
+        return out[1:]
+
+    def follow_direction(self, at):
+        """Ingat arah gerak mouse pertama dari ujung jalur."""
+        if self.path:
+            dx = abs(at.x() - self.path[-1][0])
+            dy = abs(at.y() - self.path[-1][1])
+            if (dx < 1e-6) != (dy < 1e-6):
+                self.hfirst = dy < 1e-6
 
     def finish_path(self):
         if len(self.path) > (2 if self.tool == "poly" else 1):
@@ -328,12 +347,14 @@ class Canvas(QWidget):
         for _ in range(self.rot % 4):
             transform(it, lambda x, y: (-y, x), True)
         transform(it, lambda x, y: (x + at.x(), y + at.y()))
-        used = {o.get("name") for o in self.items}
-        n = 1
-        while f"{entry['prefix']}{n}" in used:
-            n += 1
-        it["name"] = f"{entry['prefix']}{n}"
+        it["name"] = self.free_name(entry["prefix"], {o.get("name") for o in self.items})
         return it
+
+    def free_name(self, prefix, used):
+        n = 1
+        while f"{prefix}{n}" in used:
+            n += 1
+        return f"{prefix}{n}"
 
     def new_arc(self, edge):
         x, y = self.path[0]
@@ -374,7 +395,7 @@ class Canvas(QWidget):
         if self.path and self.tool == "arc":
             draw(qp, [self.new_arc(self.cursor_mm)], **colors)
         elif self.path:
-            pts = self.path + [[self.cursor_mm.x(), self.cursor_mm.y()]]
+            pts = self.path + self.route(self.cursor_mm)
             width = self.win.width_box.value() if self.tool == "track" else 0.25
             if self.tool == "poly":
                 pts.append(self.path[0])
@@ -382,6 +403,11 @@ class Canvas(QWidget):
                           QPen(QColor("white"), width, Qt.SolidLine, Qt.RoundCap))
         if self.tool == "comp":
             draw(qp, [self.new_comp(self.cursor_mm)], **colors)
+        if self.band:
+            qp.setOpacity(1)
+            qp.setPen(QPen(QColor("#ffd84d"), 0, Qt.DashLine))
+            qp.setBrush(QColor(255, 216, 77, 40))
+            qp.drawRect(QRectF(*self.band).normalized())
 
     def mousePressEvent(self, e):
         raw = self.to_mm(e.position())
@@ -396,9 +422,10 @@ class Canvas(QWidget):
         elif self.tool == "select":
             i = self.hit(raw)
             if e.modifiers() & Qt.ShiftModifier:
-                if i is not None:
-                    self.sel ^= {i}
-            elif i not in self.sel:
+                self.band = [raw, raw]  # klik = pilih satu, geser = blok
+                self.update()
+                return
+            if i not in self.sel:
                 self.sel = set() if i is None else {i}
             if i in self.sel:
                 self.drag = (p, copy.deepcopy((self.items, self.board)), False)
@@ -423,8 +450,12 @@ class Canvas(QWidget):
             pt = [p.x(), p.y()]
             if self.tool == "poly" and len(self.path) > 2 and pt == self.path[0]:
                 self.finish_path()  # klik titik awal = tutup polygon
-            elif not self.path or self.path[-1] != pt:
-                self.path.append(pt)
+            elif not self.path:
+                self.path = [pt]
+                self.hfirst = True
+            elif self.path[-1] != pt:
+                self.follow_direction(p)
+                self.path += self.route(p)
         else:
             self.push()
             if self.tool == "comp":
@@ -436,7 +467,8 @@ class Canvas(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, e):
-        if self.tool != "select" or e.button() != Qt.LeftButton:
+        if (self.tool != "select" or e.button() != Qt.LeftButton
+                or e.modifiers() & Qt.ShiftModifier):
             self.mousePressEvent(e)
             return
         pt = self.to_mm(e.position())
@@ -466,6 +498,9 @@ class Canvas(QWidget):
             self.off += e.position() - self.pan
             self.pan = e.position()
         self.cursor_mm = self.snap(self.to_mm(e.position()))
+        self.follow_direction(self.cursor_mm)
+        if self.band:
+            self.band[1] = self.to_mm(e.position())
         if self.drag:
             start, before, _ = self.drag
             d = self.cursor_mm - start
@@ -479,6 +514,18 @@ class Canvas(QWidget):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MiddleButton:
             self.pan = None
+        elif self.band and e.button() == Qt.LeftButton:
+            a, b = self.band
+            self.band = None
+            if (b - a).manhattanLength() * self.scale < 5:  # hanya klik
+                i = self.hit(a)
+                if i is not None:
+                    self.sel ^= {i}
+            else:  # pilih semua yang seluruhnya di dalam kotak
+                area = QRectF(a, b).normalized()
+                self.sel |= {i for i, it in enumerate(self.items) if area.contains(bounds(it))}
+            self.win.show_values()
+            self.update()
         elif self.drag and e.button() == Qt.LeftButton:
             if self.drag[2]:
                 self.undo_stack.append(self.drag[1])
@@ -486,19 +533,89 @@ class Canvas(QWidget):
             self.drag = None
 
     def wheelEvent(self, e):
+        delta = e.angleDelta().y() or e.angleDelta().x()
+        mods = e.modifiers()
+        if mods & (Qt.ControlModifier | Qt.ShiftModifier):
+            step = delta / 2
+            self.off += QPointF(step, 0) if mods & Qt.ControlModifier else QPointF(0, step)
+            self.cursor_mm = self.snap(self.to_mm(e.position()))
+            self.update()
+            return
         before = self.to_mm(e.position())
-        self.scale = min(200, max(2, self.scale * (1.15 if e.angleDelta().y() > 0 else 1 / 1.15)))
+        self.scale = min(200, max(2, self.scale * (1.15 if delta > 0 else 1 / 1.15)))
         self.off = e.position() - before * self.scale
         self.update()
 
     def keyPressEvent(self, e):
         if self.drag:
             return
-        if e.key() in (Qt.Key_Return, Qt.Key_Enter):
+        arrows = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0),
+                  Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}
+        if e.key() in arrows and self.sel:
+            step = self.win.grid_value()
+            if e.modifiers() & Qt.ShiftModifier:
+                step *= 10
+            dx, dy = (v * step for v in arrows[e.key()])
+            if not e.isAutoRepeat():  # tombol ditahan = satu kali undo
+                self.push()
+            for i in self.sel:
+                transform(self.items[i], lambda x, y: (x + dx, y + dy))
+        elif e.key() == Qt.Key_Space:
+            self.hfirst = not self.hfirst
+        elif e.key() in (Qt.Key_Return, Qt.Key_Enter):
             self.finish_path()
         elif e.key() == Qt.Key_Escape:
             self.path = []
             self.sel.clear()
+        self.update()
+
+    def copy_sel(self):
+        if not self.sel or self.drag:
+            return False
+        data = [self.items[i] for i in sorted(self.sel)]
+        QApplication.clipboard().setText(json.dumps({"pcb_sederhana": data}))
+        self.win.statusBar().showMessage(f"{len(data)} objek disalin")
+        return True
+
+    def cut_sel(self):
+        if self.copy_sel():
+            self.delete()
+
+    def paste(self):
+        if self.drag:
+            return
+        try:
+            new = json.loads(QApplication.clipboard().text())["pcb_sederhana"]
+        except (ValueError, KeyError, TypeError):
+            return
+        if not new:
+            return
+        self.win.set_tool("select")
+        # titik acuan: pad pertama, agar pad tetap pas di grid
+        pads = [p for it in new for p in parts(it) if p["t"] == "pad"]
+        if pads:
+            anchor = QPointF(pads[0]["x"], pads[0]["y"])
+        else:
+            anchor = self.snap(bounds(new[0]).topLeft())
+        if self.underMouse():  # tempel di posisi kursor
+            d = self.cursor_mm - anchor
+        else:  # lewat menu: geser sedikit dari aslinya
+            g = self.win.grid_value()
+            d = QPointF(2 * g, 2 * g)
+        self.push()
+        used = {it.get("name") for it in self.items}
+        for it in new:
+            transform(it, lambda x, y: (x + d.x(), y + d.y()))
+            if it["t"] == "comp":
+                if it["name"] in used:  # beri nomor label baru
+                    entry = self.win.library.get(it.get("lib"), {})
+                    prefix = entry.get("prefix") or it["name"].rstrip("0123456789") or "U"
+                    it["name"] = self.free_name(prefix, used)
+                used.add(it["name"])
+        first = len(self.items)
+        self.items.extend(new)
+        self.sel = set(range(first, len(self.items)))
+        self.win.show_values()
         self.update()
 
     def delete(self):
@@ -546,6 +663,7 @@ class Window(QMainWindow):
 
         self.view = "Semua"
         self.show_labels = self.show_vals = True
+        self.auto45 = True
         def action(menu, text, fn, key=None):
             a = QAction(text, self)
             if key:
@@ -565,6 +683,10 @@ class Window(QMainWindow):
         m = self.menuBar().addMenu("&Edit")
         action(m, "Undo", lambda: c.history(c.undo_stack, c.redo_stack), "Ctrl+Z")
         action(m, "Redo", lambda: c.history(c.redo_stack, c.undo_stack), "Ctrl+Y")
+        m.addSeparator()
+        action(m, "Cut", c.cut_sel, "Ctrl+X")
+        action(m, "Copy", c.copy_sel, "Ctrl+C")
+        action(m, "Paste", c.paste, "Ctrl+V")
         m.addSeparator()
         action(m, "Putar", c.rotate, "R")
         action(m, "Hapus", c.delete, "Del,Backspace")
@@ -618,7 +740,8 @@ class Window(QMainWindow):
             a.setChecked(n == 1)
 
         m.addSeparator()
-        for title, attr, key in (("Tampilkan label komponen", "show_labels", "N"),
+        for title, attr, key in (("Jalur otomatis 45°", "auto45", "A"),
+                                 ("Tampilkan label komponen", "show_labels", "N"),
                                  ("Tampilkan nilai komponen", "show_vals", "V")):
             a = QAction(title, self)
             a.setShortcut(QKeySequence(key))
@@ -669,6 +792,7 @@ class Window(QMainWindow):
         self.pad_w = spin(second, "Pad diameter/lebar", 2.5, 0.3, "w")
         self.pad_h = spin(second, "Pad tinggi", 2.5, 0.3, "h")
         self.hole = spin(second, "Lubang", 0.8, 0.0, "hole")
+        self.chamfer = spin(second, "Sudut 45°", 2.0, 0.0)
         third = bar()
         self.radius = spin(third, "Lingkaran: jari-jari", 5, 0.1, "r")
         self.start = spin(third, "Sudut awal", 0, 0, "start", 359)
