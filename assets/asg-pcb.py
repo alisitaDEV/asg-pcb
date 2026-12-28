@@ -383,9 +383,12 @@ class Canvas(QWidget):
         g = self.win.grid_value()
         if g * self.scale >= 6:
             qp.setPen(QPen(QColor("#5c8a72"), 0))
-            for ix in range(int(w / g) + 1):
-                for iy in range(int(h / g) + 1):
-                    qp.drawPoint(QPointF(ix * g, iy * g))
+            # hanya titik yang terlihat di layar yang digambar
+            lo = self.to_mm(QPointF(0, 0))
+            hi = self.to_mm(QPointF(self.width(), self.height()))
+            xs = range(max(0, math.ceil(lo.x() / g)), int(min(w, hi.x()) / g) + 1)
+            ys = range(max(0, math.ceil(lo.y() / g)), int(min(h, hi.y()) / g) + 1)
+            qp.drawPoints([QPointF(ix * g, iy * g) for ix in xs for iy in ys])
         view = self.win.view
         colors = dict(copper="#4f8fd9", pad_color="#d9a84b", ink="#f2f2f2", hole="#1c2226", pour="#356a9c")
         draw(qp, self.items, self.sel, tracks=view != "Top", silk=view != "Bottom",
