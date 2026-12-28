@@ -8,7 +8,7 @@ from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QKeySequence, Q
     QPainterPath, QPainterPathStroker, QImage, QPageSize, QPdfWriter, QPen, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
-    QToolBar, QVBoxLayout, QWidget)
+    QProxyStyle, QStyle, QToolBar, QVBoxLayout, QWidget)
 
 LIB_FILE = Path(__file__).resolve().parent / "library.json"
 
@@ -248,6 +248,12 @@ def draw(qp, items, sel=(), tracks=True, pads=True, silk=True,
         if p["t"] == "text" and (silk if p["layer"] == "top" else tracks):
             qp.fillPath(text_glyphs(p), mark(s, ink if p["layer"] == "top" else copper))
 
+class NoAltMenu(QProxyStyle):
+    def styleHint(self, hint, option=None, widget=None, data=None):
+        if hint == QStyle.SH_MenuBar_AltKeyNavigation:
+            return 0
+        return super().styleHint(hint, option, widget, data)
+
 class Canvas(QWidget):
     def __init__(self, win):
         super().__init__()
@@ -265,8 +271,12 @@ class Canvas(QWidget):
     def to_mm(self, pos):
         return (pos - self.off) / self.scale
 
-    def snap(self, p):
-        g = self.win.grid_value()
+    def step(self, mods=Qt.NoModifier):
+        """Langkah snap: ALT ditekan = ALT snap, selain itu grid biasa."""
+        return self.win.alt_value() if mods & Qt.AltModifier else self.win.grid_value()
+
+    def snap(self, p, mods=Qt.NoModifier):
+        g = self.step(mods)
         return QPointF(round(p.x() / g) * g, round(p.y() / g) * g)
 
     def push(self):
@@ -411,7 +421,7 @@ class Canvas(QWidget):
 
     def mousePressEvent(self, e):
         raw = self.to_mm(e.position())
-        p = self.snap(raw)
+        p = self.snap(raw, e.modifiers())
         if e.button() == Qt.MiddleButton:
             self.pan = e.position()
         elif e.button() == Qt.RightButton:
@@ -428,7 +438,7 @@ class Canvas(QWidget):
             if i not in self.sel:
                 self.sel = set() if i is None else {i}
             if i in self.sel:
-                self.drag = (p, copy.deepcopy((self.items, self.board)), False)
+                self.drag = (raw, copy.deepcopy((self.items, self.board)), False)
             self.win.show_values()
         elif self.tool == "text":
             text, ok = QInputDialog.getText(self, "Teks", "Isi teks:")
@@ -497,13 +507,14 @@ class Canvas(QWidget):
         if self.pan is not None:
             self.off += e.position() - self.pan
             self.pan = e.position()
-        self.cursor_mm = self.snap(self.to_mm(e.position()))
+        self.cursor_mm = self.snap(self.to_mm(e.position()), e.modifiers())
         self.follow_direction(self.cursor_mm)
         if self.band:
             self.band[1] = self.to_mm(e.position())
         if self.drag:
             start, before, _ = self.drag
-            d = self.cursor_mm - start
+            # jarak geser dibulatkan, jadi ALT boleh ditekan/dilepas saat menggeser
+            d = self.snap(self.to_mm(e.position()) - start, e.modifiers())
             self.items = copy.deepcopy(before[0])
             for i in self.sel:
                 transform(self.items[i], lambda x, y: (x + d.x(), y + d.y()))
@@ -552,7 +563,7 @@ class Canvas(QWidget):
         arrows = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0),
                   Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}
         if e.key() in arrows and self.sel:
-            step = self.win.grid_value()
+            step = self.step(e.modifiers())
             if e.modifiers() & Qt.ShiftModifier:
                 step *= 10
             dx, dy = (v * step for v in arrows[e.key()])
@@ -661,6 +672,8 @@ class Window(QMainWindow):
         self.last_split = ""
         self.saved = self.snapshot()
 
+        self.menu_style = NoAltMenu()
+        self.menuBar().setStyle(self.menu_style)
         self.view = "Semua"
         self.show_labels = self.show_vals = True
         self.auto45 = True
@@ -771,6 +784,12 @@ class Window(QMainWindow):
         self.grid_last = 1.0
         self.grid.currentTextChanged.connect(c.update)
         self.grid.lineEdit().returnPressed.connect(c.setFocus)
+        self.alt_grid = combo("ALT snap (mm)", ["0.5", "0.25", "0.1", "0.05"])
+        self.alt_grid.setEditable(True)
+        self.alt_grid.setInsertPolicy(QComboBox.NoInsert)
+        self.alt_grid.setCurrentText("0.1")
+        self.alt_last = 0.1
+        self.alt_grid.lineEdit().returnPressed.connect(c.setFocus)
 
         second = bar()
         def spin(b, label, value, lo, key=None, hi=500):
@@ -874,6 +893,15 @@ class Window(QMainWindow):
         except ValueError:
             pass
         return self.grid_last
+
+    def alt_value(self):
+        try:
+            g = float(self.alt_grid.currentText().replace(",", "."))
+            if 0.01 <= g <= 50:
+                self.alt_last = g
+        except ValueError:
+            pass
+        return self.alt_last
 
     def set_view(self, name):
         self.view = name
