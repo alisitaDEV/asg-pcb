@@ -8,7 +8,7 @@ from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QKeySequence, Q
     QPainterPath, QPainterPathStroker, QImage, QPageSize, QPdfWriter, QPen, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
-    QProxyStyle, QStyle, QToolBar, QVBoxLayout, QWidget)
+    QFormLayout, QMenu, QSpinBox, QProxyStyle, QStyle, QToolBar, QVBoxLayout, QWidget)
 
 LIB_FILE = Path(__file__).resolve().parent / "library.json"
 
@@ -430,6 +430,14 @@ class Canvas(QWidget):
         elif e.button() == Qt.RightButton:
             if self.tool == "comp":
                 self.win.set_tool("select")  # sama seperti tekan S
+            elif self.tool == "select":
+                if not self.drag and not self.band:
+                    i = self.hit(raw)
+                    if i is not None and i not in self.sel:
+                        self.sel = {i}
+                    self.win.show_values()
+                    self.update()
+                    self.context_menu(p).exec(e.globalPosition().toPoint())
             else:
                 self.finish_path()
         elif self.tool == "select":
@@ -595,7 +603,7 @@ class Canvas(QWidget):
         if self.copy_sel():
             self.delete()
 
-    def paste(self):
+    def paste(self, at=None):
         if self.drag:
             return
         try:
@@ -611,12 +619,20 @@ class Canvas(QWidget):
             anchor = QPointF(pads[0]["x"], pads[0]["y"])
         else:
             anchor = self.snap(bounds(new[0]).topLeft())
-        if self.underMouse():  # tempel di posisi kursor
+        if at is not None:  # dari menu klik kanan
+            d = at - anchor
+        elif self.underMouse():  # tempel di posisi kursor
             d = self.cursor_mm - anchor
         else:  # lewat menu: geser sedikit dari aslinya
             g = self.win.grid_value()
             d = QPointF(2 * g, 2 * g)
         self.push()
+        self.sel = self.add_copies(new, d)
+        self.win.show_values()
+        self.update()
+
+    def add_copies(self, new, d):
+        """Tambahkan salinan yang digeser sejauh d; kembalikan indeksnya."""
         used = {it.get("name") for it in self.items}
         for it in new:
             transform(it, lambda x, y: (x + d.x(), y + d.y()))
@@ -628,9 +644,71 @@ class Canvas(QWidget):
                 used.add(it["name"])
         first = len(self.items)
         self.items.extend(new)
-        self.sel = set(range(first, len(self.items)))
-        self.win.show_values()
+        return set(range(first, len(self.items)))
+
+    def tile(self):
+        """Perbanyak objek terpilih dalam susunan kolom x baris."""
+        if not self.sel or self.drag:
+            self.win.statusBar().showMessage("Pilih objek dulu")
+            return
+        r = QRectF()
+        for i in self.sel:
+            r = r.united(bounds(self.items[i]))
+        g = self.win.grid_value()
+        d = QDialog(self)
+        d.setWindowTitle("Tile")
+        form = QFormLayout(d)
+        def count(label):
+            w = QSpinBox()
+            w.setRange(1, 100)
+            form.addRow(label, w)
+            return w
+        def pitch(label, size):
+            w = QDoubleSpinBox()
+            w.setRange(-500, 500)  # negatif = ke kiri / ke atas
+            w.setDecimals(3)
+            w.setSuffix(" mm")
+            w.setValue(math.ceil((size + 0.8) / g) * g)
+            form.addRow(label, w)
+            return w
+        nx = count("Jumlah horizontal (X)")
+        ny = count("Jumlah vertikal (Y)")
+        px = pitch("Jarak X", r.width())
+        py = pitch("Jarak Y", r.height())
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(d.accept)
+        buttons.rejected.connect(d.reject)
+        form.addRow(buttons)
+        if d.exec():
+            self.make_tiles(nx.value(), ny.value(), px.value(), py.value())
+
+    def make_tiles(self, nx, ny, px, py):
+        if nx * ny < 2:
+            return
+        src = copy.deepcopy([self.items[i] for i in sorted(self.sel)])
+        self.push()
+        for iy in range(ny):
+            for ix in range(nx):
+                if ix or iy:  # posisi (0, 0) adalah aslinya
+                    self.sel |= self.add_copies(copy.deepcopy(src), QPointF(ix * px, iy * py))
         self.update()
+
+    def context_menu(self, at):
+        menu = QMenu(self)
+        has = bool(self.sel)
+        for text, fn, on in (("Copy\tCtrl+C", self.copy_sel, has),
+                             ("Cut\tCtrl+X", self.cut_sel, has),
+                             ("Paste\tCtrl+V", lambda: self.paste(at), True),
+                             ("Hapus\tDel", self.delete, has),
+                             (None, None, None),
+                             ("Tile…\tCtrl+T", self.tile, has)):
+            if text is None:
+                menu.addSeparator()
+                continue
+            a = menu.addAction(text)
+            a.setEnabled(on)
+            a.triggered.connect(lambda _=False, f=fn: f())
+        return menu
 
     def delete(self):
         if self.sel and not self.drag:
@@ -703,6 +781,7 @@ class Window(QMainWindow):
         action(m, "Cut", c.cut_sel, "Ctrl+X")
         action(m, "Copy", c.copy_sel, "Ctrl+C")
         action(m, "Paste", c.paste, "Ctrl+V")
+        action(m, "Tile…", c.tile, "Ctrl+T")
         m.addSeparator()
         action(m, "Putar", c.rotate, "R")
         action(m, "Hapus", c.delete, "Del,Backspace")
