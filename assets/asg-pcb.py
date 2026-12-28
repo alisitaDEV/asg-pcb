@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""PCB sederhana: top = komponen, bottom = jalur, pad di keduanya. Satuan mm."""
 import base64, copy, json, math, sys
 from functools import lru_cache
 from pathlib import Path
@@ -7,7 +6,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt, QPointF, QRectF, 
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QKeySequence, QPainter,
     QPainterPath, QPainterPathStroker, QImage, QPageSize, QPdfWriter, QPen, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
+    QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QFormLayout, QMenu, QSpinBox, QProxyStyle, QStyle, QToolBar, QVBoxLayout, QWidget)
 
 LIB_FILE = Path(__file__).resolve().parent / "library.json"
@@ -350,6 +349,37 @@ class Canvas(QWidget):
                 best = (score, i)
         return best[1]
 
+    def text_at(self, pt):
+        """Indeks teks bebas paling atas di titik pt, atau None."""
+        for i in reversed(range(len(self.items))):
+            it = self.items[i]
+            if it["t"] == "text" and path_of(it).contains(pt):
+                return i
+        return None
+
+    def comp_label_at(self, pt):
+        """Indeks komponen yang label atau nilainya ada di titik pt, atau None."""
+        for i in reversed(range(len(self.items))):
+            it = self.items[i]
+            if it["t"] != "comp":
+                continue
+            r = bounds(it)
+            x = r.center().x()
+            shown = []
+            if self.win.show_labels and it.get("name"):
+                shown.append((it["name"], r.top() - 1))
+            if self.win.show_vals and it.get("value"):
+                shown.append((it["value"], r.bottom() + 1))
+            if self.win.view != "Bottom":
+                for text, y in shown:
+                    if glyphs(text, x, y, 1.2).boundingRect().contains(pt):
+                        return i
+        return None
+
+    def editable(self):
+        """True jika tepat satu teks atau komponen terpilih."""
+        return len(self.sel) == 1 and self.items[next(iter(self.sel))]["t"] in ("text", "comp")
+
     def new_comp(self, at):
         name = self.win.lib_box.currentText()
         entry = self.win.library[name]
@@ -430,9 +460,16 @@ class Canvas(QWidget):
         elif e.button() == Qt.RightButton:
             if self.tool == "comp":
                 self.win.set_tool("select")  # sama seperti tekan S
-            elif self.tool == "select":
+            elif self.tool in ("select", "text"):
                 if not self.drag and not self.band:
-                    i = self.hit(raw)
+                    if self.tool == "text":
+                        self.win.set_tool("select")
+                    # teks diutamakan, walau menimpa jalur atau pad
+                    i = self.text_at(raw)
+                    if i is None:
+                        i = self.hit(raw)
+                    if i is None:
+                        i = self.comp_label_at(raw)
                     if i is not None and i not in self.sel:
                         self.sel = {i}
                     self.win.show_values()
@@ -442,6 +479,8 @@ class Canvas(QWidget):
                 self.finish_path()
         elif self.tool == "select":
             i = self.hit(raw)
+            if i is None:
+                i = self.comp_label_at(raw)
             if e.modifiers() & Qt.ShiftModifier:
                 self.band = [raw, raw]  # klik = pilih satu, geser = blok
                 self.update()
@@ -452,12 +491,18 @@ class Canvas(QWidget):
                 self.drag = (raw, copy.deepcopy((self.items, self.board)), False)
             self.win.show_values()
         elif self.tool == "text":
-            text, ok = QInputDialog.getText(self, "Teks", "Isi teks:")
-            if ok and text.strip():
-                self.push()
-                self.items.append({"t": "text", "x": p.x(), "y": p.y(), "text": text.strip(),
-                                   "size": self.win.text_size.value(), "rot": 0,
-                                   "layer": "bottom" if self.win.view == "Bottom" else "top"})
+            i = self.text_at(raw)
+            if i is not None:  # klik teks yang sudah ada = edit
+                self.sel = {i}
+                self.win.show_values()
+                self.win.edit_text()
+            else:
+                text, ok = QInputDialog.getText(self, "Teks", "Isi teks:")
+                if ok and text.strip():
+                    self.push()
+                    self.items.append({"t": "text", "x": p.x(), "y": p.y(), "text": text.strip(),
+                                       "size": self.win.text_size.value(), "rot": 0,
+                                       "layer": "bottom" if self.win.view == "Bottom" else "top"})
         elif self.tool == "arc":
             if not self.path:
                 self.path = [[p.x(), p.y()]]
@@ -493,6 +538,17 @@ class Canvas(QWidget):
             self.mousePressEvent(e)
             return
         pt = self.to_mm(e.position())
+        # klik ganda pada teks atau label/nilai komponen = edit
+        i = self.text_at(pt)
+        if i is None:
+            i = self.comp_label_at(pt)
+        if i is not None:
+            self.drag = None
+            self.sel = {i}
+            self.win.show_values()
+            self.update()
+            self.win.edit_text()
+            return
         flat = [p for it in self.items for p in parts(it)]
         for kind in ("pad", "track"):  # pad diutamakan
             for p in reversed(flat):
@@ -696,11 +752,14 @@ class Canvas(QWidget):
     def context_menu(self, at):
         menu = QMenu(self)
         has = bool(self.sel)
-        for text, fn, on in (("Copy\tCtrl+C", self.copy_sel, has),
+        for text, fn, on in (("Edit teks / label / nilai…\tE", self.win.edit_text, self.editable()),
+                             (None, None, None),
+                             ("Copy\tCtrl+C", self.copy_sel, has),
                              ("Cut\tCtrl+X", self.cut_sel, has),
                              ("Paste\tCtrl+V", lambda: self.paste(at), True),
                              ("Hapus\tDel", self.delete, has),
                              (None, None, None),
+                             ("Putar\tR", self.rotate, has),
                              ("Tile…\tCtrl+T", self.tile, has)):
             if text is None:
                 menu.addSeparator()
@@ -738,7 +797,7 @@ class Canvas(QWidget):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("PCB Sederhana")
+        self.setWindowTitle("ASG PCB")
         self.resize(1200, 750)
         self.library = builtin()
         try:
@@ -928,26 +987,79 @@ class Window(QMainWindow):
         return [p for i in c.sel for p in parts(c.items[i]) if p["t"] == "img"]
 
     def edit_text(self):
+        """Dialog edit: teks bebas, atau label/nilai/teks milik komponen."""
         c = self.canvas
-        if len(c.sel) != 1:
+        if c.drag or not c.editable():
             self.statusBar().showMessage("Pilih satu teks atau komponen dulu")
             return
-        it = c.items[next(iter(c.sel))]
-        if it["t"] == "comp":
-            fields = (("name", "Label:"), ("value", "Nilai (mis. 10k, 100uF):"))
-        elif it["t"] == "text":
-            fields = (("text", "Isi teks:"),)
+        index = next(iter(c.sel))
+        it = c.items[index]
+        d = QDialog(self)
+        d.setWindowTitle("Edit")
+        d.setMinimumWidth(320)
+        form = QFormLayout(d)
+        edits = []  # (bagian, kunci, widget, nilai awal)
+
+        def add_line(part, key, label):
+            w = QLineEdit(part.get(key, ""))
+            form.addRow(label, w)
+            edits.append((part_no(part), key, w, w.text()))
+
+        def add_size(part, label):
+            w = QDoubleSpinBox()
+            w.setRange(0.5, 500)
+            w.setSingleStep(0.1)
+            w.setSuffix(" mm")
+            w.setValue(part["size"])
+            form.addRow(label, w)
+            edits.append((part_no(part), "size", w, w.value()))
+
+        def part_no(part):
+            """None = item itu sendiri, angka = nomor bagian di komponen."""
+            if part is it:
+                return None
+            return next(n for n, p in enumerate(it["parts"]) if p is part)
+
+        if it["t"] == "text":
+            add_line(it, "text", "Isi teks:")
+            add_size(it, "Tinggi teks:")
         else:
+            add_line(it, "name", "Label:")
+            add_line(it, "value", "Nilai (mis. 10k, 100uF):")
+            texts = [p for p in it["parts"] if p["t"] == "text"]
+            for n, p in enumerate(texts, 1):
+                add_line(p, "text", f"Teks {n}:")
+                add_size(p, f"Tinggi teks {n}:")
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(d.accept)
+        buttons.rejected.connect(d.reject)
+        form.addRow(buttons)
+        first = edits[0][2]
+        first.setFocus()
+        first.selectAll()
+        if not d.exec():
+            c.setFocus()
             return
-        new = {}
-        for key, prompt in fields:
-            v, ok = QInputDialog.getText(self, "Edit", prompt, text=it.get(key, ""))
-            if not ok:
-                return
-            new[key] = v.strip()
-        c.push()
-        c.items[next(iter(c.sel))].update(new)
-        c.update()
+
+        changes = []
+        for no, key, w, old in edits:
+            if isinstance(w, QLineEdit):
+                new = w.text().strip()
+                if key == "text" and not new:
+                    continue  # teks kosong tidak terlihat, pakai yang lama
+            else:
+                new = w.value()
+            if new != old:
+                changes.append((no, key, new))
+        if changes:
+            c.push()
+            for no, key, new in changes:
+                target = c.items[index] if no is None else c.items[index]["parts"][no]
+                target[key] = new
+            self.show_values()
+            c.update()
+        c.setFocus()
 
     def scale_image(self, factor):
         if self.selected_images():
@@ -1153,7 +1265,7 @@ class Window(QMainWindow):
 
     def set_file(self, path):
         self.file_path = path
-        self.setWindowTitle(f"{Path(path).name} - PCB Sederhana")
+        self.setWindowTitle(f"{Path(path).name} - ASG PCB")
 
     def closeEvent(self, event):
         event.accept() if self.confirm_discard() else event.ignore()
