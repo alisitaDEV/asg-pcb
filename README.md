@@ -19,6 +19,9 @@ Aplikasi desktop ringan untuk menggambar layout PCB, dibuat dengan Python dan Py
 - Undo dan redo
 - Export PDF untuk dicetak
 
+<img width="1366" height="768" alt="Screenshot_20261228_213957" src="https://github.com/user-attachments/assets/d0333392-9808-4d01-8fcd-9dbcbf287641" />
+
+
 ## Instalasi (Linux)
 
 Kebutuhan: `python3` beserta modul `venv`, dan koneksi internet untuk mengunduh PySide6 saat pertama kali dipasang. Di Ubuntu/Debian:
