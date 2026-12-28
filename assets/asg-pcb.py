@@ -264,6 +264,7 @@ class Canvas(QWidget):
         self.cursor_mm, self.rot = QPointF(), 0
         self.drag = self.pan = self.band = None
         self.hfirst = True  # arah awal jalur: mendatar dulu atau tegak dulu
+        self.floating = None  # (objek, titik acuan) hasil paste yang menempel di kursor
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
 
@@ -446,6 +447,9 @@ class Canvas(QWidget):
                           QPen(QColor("white"), width, Qt.SolidLine, Qt.RoundCap))
         if self.tool == "comp":
             draw(qp, [self.new_comp(self.cursor_mm)], **colors)
+        if self.floating:
+            draw(qp, self.floating_items(self.cursor_mm), tracks=view != "Top", silk=view != "Bottom",
+                 labels=self.win.show_labels, values=self.win.show_vals, **colors)
         if self.band:
             qp.setOpacity(1)
             qp.setPen(QPen(QColor("#ffd84d"), 0, Qt.DashLine))
@@ -457,6 +461,11 @@ class Canvas(QWidget):
         p = self.snap(raw, e.modifiers())
         if e.button() == Qt.MiddleButton:
             self.pan = e.position()
+        elif self.floating:
+            if e.button() == Qt.LeftButton:
+                self.place_floating(p)
+            elif e.button() == Qt.RightButton:
+                self.floating = None
         elif e.button() == Qt.RightButton:
             if self.tool == "comp":
                 self.win.set_tool("select")  # sama seperti tekan S
@@ -533,7 +542,7 @@ class Canvas(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, e):
-        if (self.tool != "select" or e.button() != Qt.LeftButton
+        if (self.floating or self.tool != "select" or e.button() != Qt.LeftButton
                 or e.modifiers() & Qt.ShiftModifier):
             self.mousePressEvent(e)
             return
@@ -644,6 +653,7 @@ class Canvas(QWidget):
             self.finish_path()
         elif e.key() == Qt.Key_Escape:
             self.path = []
+            self.floating = None
             self.sel.clear()
         self.update()
 
@@ -676,15 +686,30 @@ class Canvas(QWidget):
         else:
             anchor = self.snap(bounds(new[0]).topLeft())
         if at is not None:  # dari menu klik kanan
-            d = at - anchor
-        elif self.underMouse():  # tempel di posisi kursor
-            d = self.cursor_mm - anchor
-        else:  # lewat menu: geser sedikit dari aslinya
+            self.cursor_mm = at
+        elif not self.underMouse():  # lewat menu: mulai sedikit dari aslinya
             g = self.win.grid_value()
-            d = QPointF(2 * g, 2 * g)
+            self.cursor_mm = anchor + QPointF(2 * g, 2 * g)
+        self.floating = (new, anchor)
+        self.win.statusBar().showMessage("Klik kiri: letakkan   R: putar   Klik kanan / Esc: batal")
+        self.update()
+
+    def floating_items(self, at):
+        """Salinan objek yang sedang ditempel, digeser ke posisi at."""
+        new, anchor = self.floating
+        d = at - anchor
+        items = copy.deepcopy(new)
+        for it in items:
+            transform(it, lambda x, y: (x + d.x(), y + d.y()))
+        return items
+
+    def place_floating(self, at):
+        new, anchor = self.floating
+        self.floating = None
         self.push()
-        self.sel = self.add_copies(new, d)
+        self.sel = self.add_copies(copy.deepcopy(new), at - anchor)
         self.win.show_values()
+        self.win.statusBar().showMessage(f"{len(new)} objek ditempel")
         self.update()
 
     def add_copies(self, new, d):
@@ -782,7 +807,11 @@ class Canvas(QWidget):
         self.update()
 
     def rotate(self):
-        if self.tool == "comp":
+        if self.floating:  # putar objek yang masih menempel di kursor
+            new, a = self.floating
+            for it in new:
+                transform(it, lambda x, y: (a.x() - (y - a.y()), a.y() + (x - a.x())), True)
+        elif self.tool == "comp":
             self.rot += 1
         elif self.sel:
             self.push()
@@ -1112,6 +1141,7 @@ class Window(QMainWindow):
     def set_tool(self, name):
         c = self.canvas
         c.finish_path()
+        c.floating = None  # ganti alat = batal paste
         c.tool = name
         c.sel.clear()
         self.tool_actions[name].setChecked(True)
@@ -1319,6 +1349,7 @@ class Window(QMainWindow):
             return
         c = self.canvas
         c.items, c.board, c.path = items, board, []
+        c.floating = None
         c.undo_stack.clear()  # undo tidak boleh membawa isi file lama ke file ini
         c.redo_stack.clear()
         c.sel.clear()
