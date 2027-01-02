@@ -3,13 +3,14 @@ import base64, copy, json, math, sys
 from functools import lru_cache
 from pathlib import Path
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt, QPointF, QRectF, QMarginsF, QSizeF, QLocale
-from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QKeySequence, QPainter,
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QIcon, QKeySequence, QPainter,
     QPainterPath, QPainterPathStroker, QImage, QPageSize, QPdfWriter, QPen, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QFormLayout, QMenu, QSpinBox, QProxyStyle, QStyle, QToolBar, QVBoxLayout, QWidget)
 
 LIB_FILE = Path(__file__).resolve().parent / "library.json"
+ICON_FILE = Path(__file__).resolve().parent / "asg-pcb.png"
 
 def pad(x, y, shape="round", w=2.5, h=2.5, hole=0.8):
     return {"t": "pad", "shape": shape, "x": x, "y": y, "w": w, "h": h, "hole": hole}
@@ -246,6 +247,17 @@ def draw(qp, items, sel=(), tracks=True, pads=True, silk=True,
     for p, s, _ in flat:
         if p["t"] == "text" and (silk if p["layer"] == "top" else tracks):
             qp.fillPath(text_glyphs(p), mark(s, ink if p["layer"] == "top" else copper))
+
+def draw_mask(qp, items, board, grow=0.1, negative=False):
+    """Film soldermask: hanya bukaan pad (diperlebar sejauh grow), tanpa lubang."""
+    if negative:
+        qp.fillRect(QRectF(0, 0, *board), QColor("black"))
+    color = QColor("white" if negative else "black")
+    for it in items:
+        for p in parts(it):
+            if p["t"] == "pad":
+                big = dict(p, w=p["w"] + 2 * grow, h=p["h"] + 2 * grow)
+                qp.fillPath(path_of(big), color)
 
 class NoAltMenu(QProxyStyle):
     def styleHint(self, hint, option=None, widget=None, data=None):
@@ -1364,16 +1376,27 @@ class Window(QMainWindow):
         layout = QVBoxLayout(d)
         checks = [QCheckBox("Sembunyikan pad di layer top"),
                   QCheckBox("Mirror halaman top"), QCheckBox("Mirror halaman bottom"),
-                  QCheckBox("Cetak label komponen"), QCheckBox("Cetak nilai komponen")]
+                  QCheckBox("Cetak label komponen"), QCheckBox("Cetak nilai komponen"),
+                  QCheckBox("Tambah halaman soldermask (bottom)"),
+                  QCheckBox("Soldermask negatif (latar hitam, pad putih)")]
         checks[3].setChecked(self.show_labels)
         checks[4].setChecked(self.show_vals)
+        checks[5].setChecked(True)
         for check in checks:
             layout.addWidget(check)
+        form = QFormLayout()
+        grow = QDoubleSpinBox()
+        grow.setRange(0, 2)
+        grow.setSingleStep(0.05)
+        grow.setValue(0.1)
+        grow.setSuffix(" mm")
+        form.addRow("Pelebaran bukaan tiap sisi", grow)
+        layout.addLayout(form)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(d.accept)
         buttons.rejected.connect(d.reject)
         layout.addWidget(buttons)
-        return [x.isChecked() for x in checks] if d.exec() else None
+        return [x.isChecked() for x in checks] + [grow.value()] if d.exec() else None
 
     def export_pdf(self):
         self.canvas.finish_path()
@@ -1383,7 +1406,7 @@ class Window(QMainWindow):
         path = self.ask_path(True, "pdf")
         if not path:
             return
-        hide_pads, mirror_top, mirror_bottom, labels, values = options
+        hide_pads, mirror_top, mirror_bottom, labels, values, mask, negative, grow = options
         w, h = self.canvas.board
         pdf = QPdfWriter(path)
         if w <= 190 and h <= 277:
@@ -1397,10 +1420,16 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "Gagal export", "File PDF tidak bisa ditulis.")
             return
         qp.setRenderHint(QPainter.Antialiasing)
+        items = self.canvas.items
         # Halaman 1: bottom (jalur + pad). Halaman 2: top (komponen).
-        pages = [(mirror_bottom, dict(silk=False)),
-                 (mirror_top, dict(tracks=False, pads=not hide_pads, labels=labels, values=values))]
-        for n, (mirror, layers) in enumerate(pages):
+        # Halaman 3 (opsional): soldermask bottom, arah cermin sama dengan halaman 1.
+        pages = [(mirror_bottom, lambda: draw(qp, items, silk=False)),
+                 (mirror_top, lambda: draw(qp, items, tracks=False, pads=not hide_pads,
+                                           labels=labels, values=values))]
+        if mask:
+            pages.append((mirror_bottom,
+                          lambda: draw_mask(qp, items, self.canvas.board, grow, negative)))
+        for n, (mirror, paint) in enumerate(pages):
             if n:
                 pdf.newPage()
             qp.save()
@@ -1410,10 +1439,11 @@ class Window(QMainWindow):
                 qp.translate(w, 0)
                 qp.scale(-1, 1)
             qp.setClipRect(QRectF(-.2, -.2, w + .4, h + .4))
-            draw(qp, self.canvas.items, **layers)
-            outline = QPainterPath()
-            outline.addRect(QRectF(0, 0, w, h))
-            qp.strokePath(outline, QPen(QColor("black"), 0.2))
+            paint()
+            if n == 2:  # garis batas papan hanya di halaman soldermask
+                outline = QPainterPath()
+                outline.addRect(QRectF(0, 0, w, h))
+                qp.strokePath(outline, QPen(QColor("black"), 0.2))
             qp.restore()
         qp.end()
         self.statusBar().showMessage(f"PDF tersimpan: {path}")
@@ -1421,6 +1451,10 @@ class Window(QMainWindow):
 if __name__ == "__main__":
     QLocale.setDefault(QLocale.c())  # desimal pakai titik
     app = QApplication(sys.argv)
+    # samakan dengan nama file asg-pcb.desktop agar ikon di taskbar/dock benar
+    app.setApplicationName("asg-pcb")
+    app.setDesktopFileName("asg-pcb")
+    app.setWindowIcon(QIcon(str(ICON_FILE)))
     win = Window()
     win.show()
     sys.exit(app.exec())
